@@ -2,6 +2,7 @@ package com.vcoins;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonParseException;
 import com.google.gson.reflect.TypeToken;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
@@ -30,14 +31,20 @@ import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.level.storage.LevelResource;
 
-import java.io.File;
-import java.io.FileReader;
-import java.io.FileWriter;
 import java.io.IOException;
 import java.lang.reflect.Type;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 public class VBlackMarket {
     /** 0.25% (1 in 400) chance of rolling a Legend (Roman God) item per card */
@@ -1777,7 +1784,7 @@ public class VBlackMarket {
             load(server);
         });
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
-            save(server);
+            saveAndFlush(server);
             activeServer = null;
         });
         ServerLifecycleEvents.SERVER_STOPPED.register(server -> clearWorldState());
@@ -1837,15 +1844,17 @@ public class VBlackMarket {
     }
 
     private static void load(MinecraftServer server) {
-        File file = new File(server.getWorldPath(LevelResource.ROOT).toFile(), "vcoins_blackmarket.json");
-        if (file.exists()) {
+        if (server == null) return;
+        awaitPendingSave();
+        Path file = server.getWorldPath(LevelResource.ROOT).resolve("vcoins_blackmarket.json");
+        if (Files.exists(file)) {
             readSaveFile(file);
         }
         checkAndRefreshDaily(false, server);
     }
 
-    private static void readSaveFile(File file) {
-        try (FileReader reader = new FileReader(file)) {
+    private static void readSaveFile(Path file) {
+        try (var reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
             Type type = new TypeToken<MarketSaveData>(){}.getType();
             MarketSaveData data = GSON.fromJson(reader, type);
             if (data == null) {
@@ -1864,7 +1873,7 @@ public class VBlackMarket {
                     loadPlayerRecord(entry);
                 }
             }
-        } catch (IOException e) {
+        } catch (IOException | JsonParseException e) {
             VCoinsMod.LOGGER.error("Failed to load black market data: {}", e.getMessage());
         }
     }
@@ -1898,35 +1907,91 @@ public class VBlackMarket {
         }
     }
 
-    public static void save(MinecraftServer server) {
-        File file = new File(server.getWorldPath(LevelResource.ROOT).toFile(), "vcoins_blackmarket.json");
-        try (FileWriter writer = new FileWriter(file)) {
-            List<BlackMarketItemEntry> itemEntries = new ArrayList<>();
-            for (ItemStack stack : dailyItems) {
-                itemEntries.add(new BlackMarketItemEntry(stack));
-            }
+    private static MarketSaveData snapshotSaveData() {
+        List<BlackMarketItemEntry> itemEntries = new ArrayList<>(dailyItems.size());
+        for (ItemStack stack : dailyItems) {
+            itemEntries.add(new BlackMarketItemEntry(stack));
+        }
 
-            Map<String, PlayerRecordData> recordMap = new HashMap<>();
-            for (Map.Entry<UUID, PlayerDailyRecord> entry : playerRecords.entrySet()) {
-                PlayerDailyRecord rec = entry.getValue();
-                List<BlackMarketItemEntry> customEntries = null;
-                if (rec.customItems != null) {
-                    customEntries = new ArrayList<>();
-                    for (ItemStack s : rec.customItems) {
-                        customEntries.add(new BlackMarketItemEntry(s));
-                    }
+        Map<String, PlayerRecordData> recordMap = new HashMap<>(playerRecords.size());
+        for (Map.Entry<UUID, PlayerDailyRecord> entry : playerRecords.entrySet()) {
+            PlayerDailyRecord rec = entry.getValue();
+            List<BlackMarketItemEntry> customEntries = null;
+            if (rec.customItems != null) {
+                customEntries = new ArrayList<>(rec.customItems.size());
+                for (ItemStack s : rec.customItems) {
+                    customEntries.add(new BlackMarketItemEntry(s));
                 }
-                recordMap.put(entry.getKey().toString(), new PlayerRecordData(
-                        rec.day, rec.revealedMask, rec.purchasedMask,
-                        rec.bankedResets, rec.resetSequence, customEntries,
-                        rec.lifetimeFlipCount, rec.legendNextReset, rec.mythicNextReset,
-                        rec.luckyFlipCount, rec.luckyPercent));
             }
+            recordMap.put(entry.getKey().toString(), new PlayerRecordData(
+                    rec.day, rec.revealedMask, rec.purchasedMask,
+                    rec.bankedResets, rec.resetSequence, customEntries,
+                    rec.lifetimeFlipCount, rec.legendNextReset, rec.mythicNextReset,
+                    rec.luckyFlipCount, rec.luckyPercent));
+        }
 
-            MarketSaveData data = new MarketSaveData(currentEpochDay, lastSavedEpochSecond, adminResetCount, itemEntries, recordMap);
-            GSON.toJson(data, writer);
+        return new MarketSaveData(currentEpochDay, lastSavedEpochSecond, adminResetCount, itemEntries, recordMap);
+    }
+
+    private static void writeSnapshot(Path target, MarketSaveData data) {
+        Path temp = target.resolveSibling(target.getFileName().toString() + ".tmp");
+        try {
+            Path parent = target.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            try (var writer = Files.newBufferedWriter(temp, StandardCharsets.UTF_8)) {
+                GSON.toJson(data, writer);
+            }
+            try {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException ignored) {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
         } catch (IOException e) {
             VCoinsMod.LOGGER.error("Failed to save black market data: {}", e.getMessage());
+            try {
+                Files.deleteIfExists(temp);
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private static Future<?> saveAsync(Path target) {
+        MarketSaveData snapshot = snapshotSaveData();
+        synchronized (SAVE_LOCK) {
+            pendingSave = SAVE_EXECUTOR.submit(() -> writeSnapshot(target, snapshot));
+            return pendingSave;
+        }
+    }
+
+    public static void save(MinecraftServer server) {
+        if (server == null) return;
+        saveAsync(server.getWorldPath(LevelResource.ROOT).resolve("vcoins_blackmarket.json"));
+    }
+
+    public static void saveAndFlush(MinecraftServer server) {
+        if (server == null) return;
+        awaitFuture(saveAsync(server.getWorldPath(LevelResource.ROOT).resolve("vcoins_blackmarket.json")));
+    }
+
+    private static void awaitPendingSave() {
+        Future<?> future;
+        synchronized (SAVE_LOCK) {
+            future = pendingSave;
+        }
+        awaitFuture(future);
+    }
+
+    private static void awaitFuture(Future<?> future) {
+        if (future == null) return;
+        try {
+            future.get(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            VCoinsMod.LOGGER.error("Interrupted while waiting for black market save: {}", e.getMessage());
+        } catch (Exception e) {
+            VCoinsMod.LOGGER.error("Failed while waiting for black market save: {}", e.getMessage());
         }
     }
 
@@ -2092,8 +2157,14 @@ public class VBlackMarket {
 
     private static final Gson GSON = new GsonBuilder()
             .registerTypeAdapter(BlackMarketItemEntry.class, new BlackMarketItemEntryDeserializer())
-            .setPrettyPrinting()
             .create();
+    private static final ExecutorService SAVE_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "vcoins-blackmarket-io");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final Object SAVE_LOCK = new Object();
+    private static Future<?> pendingSave;
 
     private record PlayerRecordData(long day, int revealedMask, int purchasedMask, int bankedResets, int resetSequence, List<BlackMarketItemEntry> customItems, int lifetimeFlipCount, boolean legendNextReset, boolean mythicNextReset, int luckyFlipCount, int luckyPercent) {}
     private record MarketSaveData(long day, long lastSavedEpochSecond, int adminResetCount, List<BlackMarketItemEntry> items, Map<String, PlayerRecordData> playerRecords) {}

@@ -3,12 +3,15 @@ package com.vcoins;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.Tooltip;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.item.ItemStack;
 import java.util.*;
 
 public final class VGiftBoxScreen extends VeloriaContainerScreen<VGiftBoxMenu> {
     private final List<Button> actions = new ArrayList<>();
+    private ItemStack[] boxIcons;
     private static final int[] COLORS = {0x69B3C0, 0x70C06F, 0x648BF2, 0xC069F3, 0xF8BF48};
     private final long clockOrigin = System.nanoTime();
     private long animationMillis() { return (System.nanoTime() - clockOrigin) / 1_000_000L; }
@@ -25,6 +28,12 @@ public final class VGiftBoxScreen extends VeloriaContainerScreen<VGiftBoxMenu> {
     protected void init() {
         super.init();
         actions.clear();
+        this.boxIcons = new ItemStack[5];
+        for (int i = 0; i < 5; i++) {
+            ItemStack icon = new ItemStack(VGiftBox.BOX_ITEMS[i]);
+            icon.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
+            this.boxIcons[i] = icon;
+        }
         revision = menu.value(5);
         addRenderableWidget(VeloriaButton.create(Component.translatable("fortuna.back"), b ->
                 net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking.send(new OpenShopPayload()))
@@ -39,7 +48,7 @@ public final class VGiftBoxScreen extends VeloriaContainerScreen<VGiftBoxMenu> {
                             .append("\n\n").append(Component.translatable("vcoins.gift.history." + tier + ".1"))
                             .append("\n").append(Component.translatable("vcoins.gift.history." + tier + ".2"))
                             .append("\n").append(Component.translatable("vcoins.gift.jackpot_item",
-                                    new net.minecraft.world.item.ItemStack(VGiftBox.jackpot(tier)).getHoverName())))).build()));
+                                    new ItemStack(VGiftBox.jackpot(tier)).getHoverName())))).build()));
             actions.add(addRenderableWidget(VeloriaButton.create(Component.translatable("vcoins.gift.open"), b -> send(tier + 5))
                     .bounds(leftPos + 12 + i * 67, topPos + 148, 62, 18).build()));
         }
@@ -100,9 +109,7 @@ public final class VGiftBoxScreen extends VeloriaContainerScreen<VGiftBoxMenu> {
         g.pose().pushMatrix();
         g.pose().translate(cx + shake, cy - lift);
         g.pose().scale(2.4f * scale, 2.4f * scale);
-        var icon = new net.minecraft.world.item.ItemStack(VGiftBox.BOX_ITEMS[tier]);
-        icon.set(net.minecraft.core.component.DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
-        g.item(icon, -8, -8);
+        g.item(this.boxIcons[tier], -8, -8);
         g.pose().popMatrix();
     }
 

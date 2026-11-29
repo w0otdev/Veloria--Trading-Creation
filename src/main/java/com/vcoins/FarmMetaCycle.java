@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** Stateless wall-clock simulation: identical on clients, servers and after a restart. */
 public final class FarmMetaCycle {
@@ -14,7 +15,15 @@ public final class FarmMetaCycle {
     // Tokens match complete underscore-delimited words/sequences, never namespace or enchantments.
     private record Family(String name, String[] primary, String[] related) {}
     private static Family family(String name, String primary, String related) {
-        return new Family(name, primary.split(","), related.split(","));
+        return new Family(name, padTokens(primary), padTokens(related));
+    }
+
+    private static String[] padTokens(String csv) {
+        String[] parts = csv.split(",");
+        for (int i = 0; i < parts.length; i++) {
+            parts[i] = "_" + parts[i] + "_";
+        }
+        return parts;
     }
 
     private static final List<Family> FAMILIES = List.of(
@@ -45,7 +54,7 @@ public final class FarmMetaCycle {
     );
 
     public record Meta(String family, boolean surge) {}
-    private record Schedule(long cycle, List<Integer> families) {}
+    private record Schedule(long cycle, List<Integer> families, ConcurrentHashMap<String, Double> influenceCache) {}
     private static volatile Schedule cachedSchedule;
 
     private FarmMetaCycle() {}
@@ -57,7 +66,7 @@ public final class FarmMetaCycle {
         List<Integer> indices = new ArrayList<>();
         for (int i = 0; i < FAMILIES.size(); i++) indices.add(i);
         Collections.shuffle(indices, new Random(cycle * 0x9E3779B97F4A7C15L ^ 0x56454C4F524941L));
-        Schedule result = new Schedule(cycle, List.copyOf(indices.subList(0, 3)));
+        Schedule result = new Schedule(cycle, List.copyOf(indices.subList(0, 3)), new ConcurrentHashMap<>());
         cachedSchedule = result;
         return result;
     }
@@ -72,24 +81,29 @@ public final class FarmMetaCycle {
         return List.copyOf(result);
     }
 
-    private static boolean matches(String path, String[] tokens) {
-        String padded = "_" + path + "_";
-        for (String token : tokens) if (padded.contains("_" + token + "_")) return true;
+    private static boolean matches(String paddedPath, String[] paddedTokens) {
+        for (String token : paddedTokens) if (paddedPath.contains(token)) return true;
         return false;
     }
 
     /** Strongest matching relationship wins, so overlapping families never exceed the limits. */
     static double influence(String key, long epochSecond) {
-        String id = key.split("\\|", 2)[0];
-        String path = id.substring(id.indexOf(':') + 1);
+        int sep = key.indexOf('|');
+        String id = sep < 0 ? key : key.substring(0, sep);
         Schedule schedule = schedule(epochSecond);
+        Double cached = schedule.influenceCache().get(id);
+        if (cached != null) return cached;
+        int colon = id.indexOf(':');
+        String path = colon < 0 ? id : id.substring(colon + 1);
+        String padded = "_" + path + "_";
         double strongest = 0;
         for (int i = 0; i < schedule.families().size(); i++) {
             Family family = FAMILIES.get(schedule.families().get(i));
-            double weight = matches(path, family.primary()) ? 1.0
-                    : matches(path, family.related()) ? 0.60 : 0.0;
+            double weight = matches(padded, family.primary()) ? 1.0
+                    : matches(padded, family.related()) ? 0.60 : 0.0;
             if (weight > Math.abs(strongest)) strongest = i == 2 ? -weight : weight;
         }
+        schedule.influenceCache().putIfAbsent(id, strongest);
         return strongest;
     }
 

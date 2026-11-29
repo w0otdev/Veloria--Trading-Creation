@@ -18,7 +18,6 @@ public record BlackMarketSyncPayload(
         int resetSequence,
         List<ItemStack> items,
         int lifetimeFlipCount,
-        /** Current lucky bonus %, increments of 5 per 130 non-legend flips */
         int luckyPercent
 ) implements CustomPacketPayload {
     public static final CustomPacketPayload.Type<BlackMarketSyncPayload> ID =

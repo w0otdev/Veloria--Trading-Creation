@@ -3,6 +3,7 @@ package com.vcoins;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -19,6 +20,9 @@ public class VCoinsPricing {
     private static final Map<String, Long> prices = new HashMap<>();
     private static final Map<String, ShopCategory> categories = new HashMap<>();
     private static final Map<String, Integer> baseTierPercents = new HashMap<>();
+    private static final Map<String, Boolean> rareMarketCache = new ConcurrentHashMap<>();
+    private static final Map<Item, Rarity> itemInnateRarities = new ConcurrentHashMap<>();
+    private static final Map<Item, Integer> itemRarityPercents = new ConcurrentHashMap<>();
     private static volatile boolean initialized = false;
 
     public static synchronized void ensureInitialized() {
@@ -31,6 +35,9 @@ public class VCoinsPricing {
         prices.clear();
         categories.clear();
         baseTierPercents.clear();
+        rareMarketCache.clear();
+        itemInnateRarities.clear();
+        itemRarityPercents.clear();
         // ==================== BASIC / EASILY FARMABLE BLOCKS (Priced to eliminate AFK exploit loops) ====================
         // Common material prices below are normalized together after catalogue creation.
         // Sand anchor: 507 buy -> 152 sell; 54 * 64 sand sells for ~525k coins.
@@ -276,8 +283,13 @@ public class VCoinsPricing {
             if (item != Items.AIR) {
                 String id = BuiltInRegistries.ITEM.getKey(item).toString();
                 ShopCategory category = getCategoryForItem(item);
+                Rarity rarity = item.getDefaultInstance().getRarity();
+                int rarityPercent = rarityPricePercent(rarity);
                 categories.put(id, category);
-                baseTierPercents.put(id, rarityPricePercent(item.getDefaultInstance().getRarity()));
+                itemInnateRarities.put(item, rarity);
+                itemRarityPercents.put(item, rarityPercent);
+                baseTierPercents.put(id, rarityPercent);
+                rareMarketCache.put(id, computeIsRareMarketItem(id, item, rarity));
 
                 if (!isTradeable(item)) {
                     prices.remove(id);
@@ -337,10 +349,31 @@ public class VCoinsPricing {
         prices.put(id, price);
     }
 
+    private static String baseItemId(String itemId) {
+        int sep = itemId.indexOf('|');
+        return sep < 0 ? itemId : itemId.substring(0, sep);
+    }
+
     public static long getBasePrice(String itemId) {
         ensureInitialized();
-        String id = itemId.split("\\|", 2)[0];
+        String id = baseItemId(itemId);
         return percentageOf(prices.getOrDefault(id, 0L), baseTierPercents.getOrDefault(id, 100));
+    }
+
+    private static Rarity getInnateRarity(Item item) {
+        Rarity cached = itemInnateRarities.get(item);
+        if (cached != null) return cached;
+        Rarity computed = item.getDefaultInstance().getRarity();
+        itemInnateRarities.putIfAbsent(item, computed);
+        return computed;
+    }
+
+    private static int getInnateRarityPercent(Item item) {
+        Integer cached = itemRarityPercents.get(item);
+        if (cached != null) return cached;
+        int computed = rarityPricePercent(getInnateRarity(item));
+        itemRarityPercents.putIfAbsent(item, computed);
+        return computed;
     }
 
     private static int rarityPricePercent(Rarity rarity) {
@@ -364,14 +397,20 @@ public class VCoinsPricing {
 
     public static int getTierPricePercent(ItemStack stack) {
         // Use innate rarity: enchanting an item must not create a resale tier upgrade.
-        return Math.max(rarityPricePercent(stack.getItem().getDefaultInstance().getRarity()),
-                cardPricePercent(stack));
+        return Math.max(getInnateRarityPercent(stack.getItem()), cardPricePercent(stack));
     }
 
     public static boolean isRareMarketItem(String itemId) {
-        if (itemId.contains("|")) return true; // Enchanted variants use rare-item limits.
+        if (itemId.indexOf('|') >= 0) return true; // Enchanted variants use rare-item limits.
+        Boolean cached = rareMarketCache.get(itemId);
+        if (cached != null) return cached;
         Item item = BuiltInRegistries.ITEM.getValue(net.minecraft.resources.Identifier.parse(itemId));
-        Rarity rarity = item.getDefaultInstance().getRarity();
+        boolean rare = computeIsRareMarketItem(itemId, item, getInnateRarity(item));
+        rareMarketCache.putIfAbsent(itemId, rare);
+        return rare;
+    }
+
+    private static boolean computeIsRareMarketItem(String itemId, Item item, Rarity rarity) {
         return rarity == Rarity.RARE || rarity == Rarity.EPIC || VBlackMarket.isValuableItem(item)
                 || itemId.contains("diamond") || itemId.contains("netherite")
                 || itemId.equals("minecraft:dragon_egg");
@@ -389,8 +428,14 @@ public class VCoinsPricing {
     /** Same enchantment types share a cycle across levels, preserving level ordering. */
     public static String getMarketKey(ItemStack stack) {
         String id = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
-        var enchantments = new java.util.TreeSet<>(getEnchantmentValues(stack).keySet());
-        return enchantments.isEmpty() ? id : id + "|" + String.join(",", enchantments);
+        if (stack.getComponentsPatch().isEmpty()) {
+            return id;
+        }
+        Map<String, EnchantmentValue> enchantments = getEnchantmentValues(stack);
+        if (enchantments.isEmpty()) {
+            return id;
+        }
+        return id + "|" + String.join(",", new java.util.TreeSet<>(enchantments.keySet()));
     }
 
     public static long getReferencePrice(ItemStack stack) {
@@ -405,7 +450,7 @@ public class VCoinsPricing {
         ensureInitialized();
         long base = prices.getOrDefault(id, 0L);
         if (base <= 0) return 0L;
-        if (!id.startsWith("minecraft:")) base = Math.max(base, getRarityFloor(stack.getItem().getDefaultInstance().getRarity()));
+        if (!id.startsWith("minecraft:")) base = Math.max(base, getRarityFloor(getInnateRarity(stack.getItem())));
         base = safeAdd(base, getPotionPremium(stack, base));
         return percentageOf(safeAdd(base, getEnchantmentPremium(stack)), getTierPricePercent(stack));
     }
@@ -477,7 +522,7 @@ public class VCoinsPricing {
     }
 
     private static long calculateSellPrice(String itemId, long buyPrice) {
-        if (buyPrice <= 0 || isCreativeOnly(itemId.split("\\|", 2)[0])) return 0L;
+        if (buyPrice <= 0 || isCreativeOnly(baseItemId(itemId))) return 0L;
         return percentageOf(buyPrice, 75);
     }
     private static long getDurabilityAdjustedPrice(ItemStack stack, long fullPrice) {
@@ -1254,14 +1299,19 @@ public class VCoinsPricing {
     }
 
     public static Map<String, EnchantmentValue> getEnchantmentValues(ItemStack stack) {
-        Map<String, EnchantmentValue> values = new HashMap<>();
         if (stack.isEmpty()) {
-            return values;
+            return Map.of();
+        }
+        ItemEnchantments enchantments = stack.getEnchantments();
+        ItemEnchantments stored = stack.getOrDefault(
+                DataComponents.STORED_ENCHANTMENTS, ItemEnchantments.EMPTY);
+        if (enchantments.isEmpty() && stored.isEmpty()) {
+            return Map.of();
         }
 
-        collectEnchantments(values, stack.getEnchantments());
-        collectEnchantments(values, stack.getOrDefault(
-                DataComponents.STORED_ENCHANTMENTS, ItemEnchantments.EMPTY));
+        Map<String, EnchantmentValue> values = new HashMap<>();
+        collectEnchantments(values, enchantments);
+        collectEnchantments(values, stored);
         return values;
     }
 

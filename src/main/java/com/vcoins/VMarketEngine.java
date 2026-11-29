@@ -1,58 +1,93 @@
 package com.vcoins;
 
 import com.google.gson.Gson;
-import com.google.gson.GsonBuilder;
+import com.google.gson.JsonParseException;
 import com.google.gson.reflect.TypeToken;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.ChatFormatting;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.storage.LevelResource;
 
-import java.io.File;
-import java.io.FileReader;
-import java.io.FileWriter;
 import java.io.IOException;
 import java.lang.reflect.Type;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Instant;
-import net.minecraft.world.item.ItemStack;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 public class VMarketEngine {
-    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final Gson GSON = new Gson();
+    private static final ExecutorService SAVE_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "vcoins-market-io");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final Object SAVE_LOCK = new Object();
+    private static Future<?> pendingSave;
 
     public static final double MIN_MULTIPLIER = FarmMetaCycle.MIN_MULTIPLIER;
     public static final double MAX_MULTIPLIER = FarmMetaCycle.MAX_MULTIPLIER;
     public static final double HALF_LIFE_SECONDS = 1800.0; // 30 minutes mean-reversion half-life
 
+    private static final long KEY_ONLY_REF = -1L;
+    private static final long PLAIN_STACK_REF = -2L;
+
     public static class MarketItemState {
         public int netVolume;
         public long lastTradedEpoch;
+        transient double exactVolume;
 
         public MarketItemState(int netVolume, long lastTradedEpoch) {
+            this(netVolume, lastTradedEpoch, netVolume);
+        }
+
+        MarketItemState(int netVolume, long lastTradedEpoch, double exactVolume) {
             this.netVolume = netVolume;
             this.lastTradedEpoch = lastTradedEpoch;
+            this.exactVolume = exactVolume;
         }
     }
 
     public enum TrendDirection {
-        SURGING(ChatFormatting.GOLD),
-        RISING(ChatFormatting.GREEN),
-        STABLE(ChatFormatting.GRAY),
-        FALLING(ChatFormatting.RED),
-        CRASHING(ChatFormatting.RED);
+        SURGING(ChatFormatting.GOLD, "↑"),
+        RISING(ChatFormatting.GREEN, "↑"),
+        STABLE(ChatFormatting.GRAY, "→"),
+        FALLING(ChatFormatting.RED, "↓"),
+        CRASHING(ChatFormatting.RED, "↓");
 
         private final ChatFormatting color;
+        private final String arrow;
+        private final Component arrowComponent;
 
-        TrendDirection(ChatFormatting color) {
+        TrendDirection(ChatFormatting color, String arrow) {
             this.color = color;
+            this.arrow = arrow;
+            this.arrowComponent = Component.literal(arrow).withStyle(color);
         }
 
         public ChatFormatting getColor() {
             return color;
+        }
+
+        public String getArrow() {
+            return arrow;
+        }
+
+        public Component getArrowComponent() {
+            return arrowComponent;
         }
     }
 
@@ -63,11 +98,11 @@ public class VMarketEngine {
             String reasonKey
     ) {
         public String getArrow() {
-            return switch (direction) {
-                case RISING, SURGING -> "↑";
-                case FALLING, CRASHING -> "↓";
-                case STABLE -> "→";
-            };
+            return direction.getArrow();
+        }
+
+        public Component getArrowComponent() {
+            return direction.getArrowComponent();
         }
 
         public Component getBadge() {
@@ -77,18 +112,76 @@ public class VMarketEngine {
         }
     }
 
+    private record TrendCacheKey(String key, boolean selling, long reference, int damage) {}
+
+    /** Lock-free per-second lookup cache with generation-guarded invalidation. */
+    private static final class TrendCache {
+        private volatile long epochSecond = Long.MIN_VALUE;
+        private volatile long generation = 0L;
+        private final ConcurrentHashMap<TrendCacheKey, MarketTrend> entries = new ConcurrentHashMap<>();
+
+        long generation() {
+            return generation;
+        }
+
+        MarketTrend get(long epoch, TrendCacheKey cacheKey) {
+            if (this.epochSecond != epoch) {
+                return null;
+            }
+            return entries.get(cacheKey);
+        }
+
+        synchronized void put(long epoch, long expectedGeneration, TrendCacheKey cacheKey, MarketTrend value) {
+            if (this.generation != expectedGeneration || epoch < this.epochSecond) {
+                return;
+            }
+            if (this.epochSecond != epoch) {
+                entries.clear();
+                this.epochSecond = epoch;
+            }
+            entries.put(cacheKey, value);
+        }
+
+        synchronized void clear() {
+            generation++;
+            entries.clear();
+            epochSecond = Long.MIN_VALUE;
+        }
+
+        void invalidateKey(String key) {
+            if (entries.isEmpty()) {
+                return;
+            }
+            synchronized (this) {
+                generation++;
+                entries.keySet().removeIf(k -> k.key().equals(key));
+            }
+        }
+    }
+
     // Server-side active commodity tracking
     private static final Map<String, MarketItemState> serverItemStates = new ConcurrentHashMap<>();
+    private static final TrendCache serverTrendCache = new TrendCache();
     private static long lastSavedEpochSecond = 0L;
+    private static long lastPruneEpochSecond = 0L;
 
     // Client-side synchronization cache
     private static final Map<String, MarketItemState> clientItemStates = new ConcurrentHashMap<>();
+    private static final TrendCache clientTrendCache = new TrendCache();
     private static volatile Thread clientThread;
 
     public static void registerClientThread() { clientThread = Thread.currentThread(); }
     private static boolean isClientThread() { return Thread.currentThread() == clientThread; }
-    public static void clearClientSync() { clientItemStates.clear(); clientServerEpochDelta = 0; }
+    public static void clearClientSync() {
+        clientItemStates.clear();
+        clientServerEpochDelta = 0;
+        clientTrendCache.clear();
+    }
     private static long clientServerEpochDelta = 0L;
+
+    private static TrendCache currentTrendCache() {
+        return isClientThread() ? clientTrendCache : serverTrendCache;
+    }
 
     public static long getEffectiveEpochSecond() {
         return Instant.now().getEpochSecond() + (isClientThread() ? clientServerEpochDelta : 0);
@@ -99,27 +192,39 @@ public class VMarketEngine {
         return MarketCycle.multiplier(itemId, VCoinsPricing.isRareMarketItem(itemId), epochSecond);
     }
 
-    /** Market depth decreases smoothly as the base price increases. */
+    /** Market depth decreases smoothly as the base price increases (scaled for 10k+ bulk traders). */
     public static int calculateMarketDepth(long basePrice) {
         if (basePrice <= 0) {
             basePrice = 1;
         }
-        // Smoothly scale market depth according to base item valuation.
-        // Even the highest-tier endgame treasures have sufficient market depth (minimum 120),
-        // preventing a small handful of purchases from artificially and abruptly spiking prices.
-        double depth = 4500.0 / Math.pow((double) basePrice, 0.22);
-        return Math.max(120, Math.min(5000, (int) Math.round(depth)));
+        double depth = 24_000.0 / Math.pow((double) basePrice, 0.28);
+        return Math.max(240, Math.min(25_000, (int) Math.round(depth)));
+    }
+
+    private static double getDecayedExactVolume(MarketItemState state, long nowEpoch) {
+        if (state == null) {
+            return 0.0;
+        }
+        double baseVol = Math.abs(state.exactVolume - state.netVolume) <= 1.0
+                ? state.exactVolume : (double) state.netVolume;
+        long elapsed = Math.max(0L, nowEpoch - state.lastTradedEpoch);
+        if (elapsed <= 0) {
+            return baseVol;
+        }
+        double halfLives = (double) elapsed / HALF_LIFE_SECONDS;
+        return baseVol * Math.pow(0.5, halfLives);
     }
 
     public static int getDecayedVolume(MarketItemState state, long nowEpoch) {
+        if (state == null) {
+            return 0;
+        }
         long elapsed = Math.max(0L, nowEpoch - state.lastTradedEpoch);
         if (elapsed <= 0) {
             return state.netVolume;
         }
 
-        double halfLives = (double) elapsed / HALF_LIFE_SECONDS;
-        double decay = Math.pow(0.5, halfLives);
-        int decayed = (int) Math.round(state.netVolume * decay);
+        int decayed = (int) Math.round(getDecayedExactVolume(state, nowEpoch));
         return Math.abs(decayed) < 1 ? 0 : decayed;
     }
 
@@ -130,12 +235,11 @@ public class VMarketEngine {
         int depth = calculateMarketDepth(basePrice);
         double ratio = (double) volume / (double) depth;
         double absRatio = Math.abs(ratio);
-        // Progressive elasticity: small routine retail purchases (|volume| < 10% depth)
-        // produce gentle, cushion-absorbed price shifts rather than immediate twitchy spikes.
-        // Heavy sustained volume progressively exerts standard market pressure up to limits.
-        double progressive = Math.pow(absRatio, 1.25);
-        double delta = Math.signum(ratio) * progressive * 0.25;
-        return Math.max(-0.65, Math.min(1.35, delta));
+        // Progressive elasticity: routine 1-2 item trades barely budge quotes while bulk stacks,
+        // shulkers, and meta waves drive sharp surges and crashes across the full cycle range.
+        double progressive = Math.pow(absRatio, 1.35);
+        double delta = Math.signum(ratio) * progressive * 0.65;
+        return Math.max(-0.80, Math.min(2.60, delta));
     }
 
     public static double getVolumeModifier(String key, long basePrice, long nowEpoch) {
@@ -160,18 +264,74 @@ public class VMarketEngine {
         return FarmMetaCycle.apply(key, epoch, ordinary);
     }
 
-    public static MarketTrend getTrend(String key) { return trend(key, false, null); }
-    public static MarketTrend getTrend(ItemStack stack) { return trend(VCoinsPricing.getMarketKey(stack), false, stack); }
-    public static MarketTrend getSellTrend(ItemStack stack) { return trend(VCoinsPricing.getSellMarketKey(stack), true, stack); }
-
-    private static MarketTrend trend(String key, boolean selling, ItemStack stack) {
+    public static MarketTrend getTrend(String key) {
         long now = getEffectiveEpochSecond();
+        TrendCache cache = currentTrendCache();
+        TrendCacheKey cacheKey = new TrendCacheKey(key, false, KEY_ONLY_REF, 0);
+        MarketTrend cached = cache.get(now, cacheKey);
+        if (cached != null) {
+            return cached;
+        }
+        long gen = cache.generation();
+        MarketTrend computed = computeTrend(key, false, null, null, now);
+        cache.put(now, gen, cacheKey, computed);
+        return computed;
+    }
+
+    public static MarketTrend getTrend(ItemStack stack) {
+        return trendForStack(stack, false);
+    }
+
+    public static MarketTrend getSellTrend(ItemStack stack) {
+        return trendForStack(stack, true);
+    }
+
+    private static MarketTrend trendForStack(ItemStack stack, boolean selling) {
+        long now = getEffectiveEpochSecond();
+        TrendCache cache = currentTrendCache();
+        if (stack.getComponentsPatch().isEmpty()) {
+            String itemId = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
+            TrendCacheKey cacheKey = new TrendCacheKey(itemId, selling, PLAIN_STACK_REF, 0);
+            MarketTrend cached = cache.get(now, cacheKey);
+            if (cached != null) {
+                return cached;
+            }
+            long gen = cache.generation();
+            String marketKey = selling ? VCoinsPricing.getSellMarketKey(stack) : VCoinsPricing.getMarketKey(stack);
+            MarketTrend computed = computeTrend(marketKey, selling, stack, null, now);
+            cache.put(now, gen, cacheKey, computed);
+            return computed;
+        }
+
+        String marketKey = selling ? VCoinsPricing.getSellMarketKey(stack) : VCoinsPricing.getMarketKey(stack);
+        long reference = selling ? VCoinsPricing.getReferenceSellPrice(stack) : VCoinsPricing.getReferencePrice(stack);
+        int damage = selling ? stack.getDamageValue() : 0;
+        TrendCacheKey cacheKey = new TrendCacheKey(marketKey, selling, reference, damage);
+        MarketTrend cached = cache.get(now, cacheKey);
+        if (cached != null) {
+            return cached;
+        }
+        long gen = cache.generation();
+        MarketTrend computed = computeTrend(marketKey, selling, stack, reference, now);
+        cache.put(now, gen, cacheKey, computed);
+        return computed;
+    }
+
+    private static MarketTrend computeTrend(String key, boolean selling, ItemStack stack,
+                                            Long precomputedReference, long now) {
         double mult = multiplierAt(key, now, selling);
         int percent = (int) Math.round((mult - 1) * 100);
         if (stack != null) {
-            long reference = selling ? VCoinsPricing.getReferenceSellPrice(stack) : VCoinsPricing.getReferencePrice(stack);
-            long current = selling ? VCoinsPricing.getSellPrice(stack) : VCoinsPricing.getPrice(stack);
-            percent = reference <= 0 ? 0 : (int) Math.round((current / (double) reference - 1) * 100);
+            long reference = precomputedReference != null ? precomputedReference
+                    : (selling ? VCoinsPricing.getReferenceSellPrice(stack) : VCoinsPricing.getReferencePrice(stack));
+            if (reference <= 0) {
+                percent = 0;
+            } else {
+                long current = selling
+                        ? VCoinsPricing.getSellPrice(stack)
+                        : Math.max(1L, Math.round(reference * mult));
+                percent = (int) Math.round((current / (double) reference - 1) * 100);
+            }
         }
         // Icon and badge describe the same rounded deviation from the reference price.
         TrendDirection direction = directionForPercent(percent);
@@ -191,11 +351,13 @@ public class VMarketEngine {
         long now = Instant.now().getEpochSecond();
         serverItemStates.compute(itemId, (k, v) -> {
             if (v == null) {
-                return new MarketItemState(count, now);
+                return new MarketItemState(count, now, count);
             }
-            int current = getDecayedVolume(v, now);
-            return new MarketItemState(current + count, now);
+            double nextExact = Math.clamp(getDecayedExactVolume(v, now) + count, -500_000_000.0, 500_000_000.0);
+            int nextRounded = (int) Math.round(nextExact);
+            return new MarketItemState(nextRounded, now, nextExact);
         });
+        serverTrendCache.invalidateKey(itemId);
     }
 
     public static void recordSell(String itemId, int count) {
@@ -203,34 +365,42 @@ public class VMarketEngine {
         long now = Instant.now().getEpochSecond();
         serverItemStates.compute(itemId, (k, v) -> {
             if (v == null) {
-                return new MarketItemState(-count, now);
+                return new MarketItemState(-count, now, -count);
             }
-            int current = getDecayedVolume(v, now);
-            return new MarketItemState(current - count, now);
+            double nextExact = Math.clamp(getDecayedExactVolume(v, now) - count, -500_000_000.0, 500_000_000.0);
+            int nextRounded = (int) Math.round(nextExact);
+            return new MarketItemState(nextRounded, now, nextExact);
         });
+        serverTrendCache.invalidateKey(itemId);
     }
 
     public static void tick(MinecraftServer server) {
         if (server == null) return;
         long now = Instant.now().getEpochSecond();
 
-        // Prune zeroed volumes and decay
-        serverItemStates.entrySet().removeIf(entry -> {
-            int decayed = getDecayedVolume(entry.getValue(), now);
-            if (decayed == 0) {
-                return true;
-            }
-            return false;
-        });
+        // Prune zeroed volumes periodically; fresh entries (<60s old) cannot decay to zero.
+        if (now - lastPruneEpochSecond >= 30L) {
+            lastPruneEpochSecond = now;
+            serverItemStates.entrySet().removeIf(entry -> {
+                MarketItemState state = entry.getValue();
+                if (now - state.lastTradedEpoch < 60L) {
+                    return false;
+                }
+                return getDecayedVolume(state, now) == 0;
+            });
+        }
 
         syncToActiveShoppers(server);
     }
 
     public static void syncToActiveShoppers(MinecraftServer server) {
         if (server == null) return;
-        MarketSyncPayload payload = createSyncPayload();
+        MarketSyncPayload payload = null;
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             if (player.containerMenu instanceof VTradeScreenHandler || player.containerMenu instanceof VBlackMarketScreenHandler) {
+                if (payload == null) {
+                    payload = createSyncPayload();
+                }
                 ServerPlayNetworking.send(player, payload);
             }
         }
@@ -256,10 +426,12 @@ public class VMarketEngine {
         clientItemStates.clear();
         if (volumes != null) volumes.forEach((key, volume) ->
                 clientItemStates.put(key, new MarketItemState(volume, serverEpochSecond)));
+        clientTrendCache.clear();
     }
 
     public static void reset(MinecraftServer server) {
         serverItemStates.clear();
+        serverTrendCache.clear();
         clearClientSync();
         if (server != null) {
             save(server);
@@ -272,47 +444,110 @@ public class VMarketEngine {
     }
 
     public static void load(MinecraftServer server) {
-        serverItemStates.clear();
-        File file = new File(server.getWorldPath(LevelResource.ROOT).toFile(), "vcoins_market.json");
-        if (file.exists()) {
-            try (FileReader reader = new FileReader(file)) {
-                Type type = new TypeToken<MarketSaveData>(){}.getType();
-                MarketSaveData data = GSON.fromJson(reader, type);
-                if (data != null && data.items != null) {
-                    long now = Instant.now().getEpochSecond();
-                    serverItemStates.clear();
-                    lastSavedEpochSecond = data.lastSavedEpochSecond;
+        if (server == null) return;
+        awaitPendingSave();
+        loadFromPath(server.getWorldPath(LevelResource.ROOT).resolve("vcoins_market.json"));
+    }
 
-                    for (Map.Entry<String, ItemSaveRecord> entry : data.items.entrySet()) {
-                        ItemSaveRecord rec = entry.getValue();
-                        MarketItemState state = new MarketItemState(rec.netVolume, rec.lastTradedEpoch);
-                        int decayed = getDecayedVolume(state, now);
-                        if (decayed != 0) {
-                            serverItemStates.put(entry.getKey(), new MarketItemState(decayed, now));
-                        }
+    static void loadFromPath(Path path) {
+        serverItemStates.clear();
+        serverTrendCache.clear();
+        if (path == null || !Files.exists(path)) {
+            return;
+        }
+        try (var reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+            Type type = new TypeToken<MarketSaveData>(){}.getType();
+            MarketSaveData data = GSON.fromJson(reader, type);
+            if (data != null && data.items != null) {
+                long now = Instant.now().getEpochSecond();
+                lastSavedEpochSecond = data.lastSavedEpochSecond;
+
+                for (Map.Entry<String, ItemSaveRecord> entry : data.items.entrySet()) {
+                    ItemSaveRecord rec = entry.getValue();
+                    if (rec == null) continue;
+                    MarketItemState state = new MarketItemState(rec.netVolume, rec.lastTradedEpoch);
+                    int decayed = getDecayedVolume(state, now);
+                    if (decayed != 0) {
+                        serverItemStates.put(entry.getKey(), new MarketItemState(decayed, now));
                     }
                 }
-            } catch (IOException e) {
-                VCoinsMod.LOGGER.error("Failed to load market engine data: {}", e.getMessage());
+            }
+        } catch (IOException | JsonParseException e) {
+            VCoinsMod.LOGGER.error("Failed to load market engine data: {}", e.getMessage());
+        }
+    }
+
+    private static MarketSaveData snapshotSaveData() {
+        long now = Instant.now().getEpochSecond();
+        Map<String, ItemSaveRecord> itemsMap = new HashMap<>();
+        for (Map.Entry<String, MarketItemState> entry : serverItemStates.entrySet()) {
+            int decayed = getDecayedVolume(entry.getValue(), now);
+            if (decayed != 0) {
+                itemsMap.put(entry.getKey(), new ItemSaveRecord(decayed, now));
+            }
+        }
+        return new MarketSaveData(now, itemsMap);
+    }
+
+    private static void writeSnapshot(Path target, MarketSaveData data) {
+        Path temp = target.resolveSibling(target.getFileName().toString() + ".tmp");
+        try {
+            Path parent = target.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            try (var writer = Files.newBufferedWriter(temp, StandardCharsets.UTF_8)) {
+                GSON.toJson(data, writer);
+            }
+            try {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException ignored) {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException e) {
+            VCoinsMod.LOGGER.error("Failed to save market engine data: {}", e.getMessage());
+            try {
+                Files.deleteIfExists(temp);
+            } catch (IOException ignored) {
             }
         }
     }
 
+    static Future<?> saveAsync(Path target) {
+        MarketSaveData snapshot = snapshotSaveData();
+        synchronized (SAVE_LOCK) {
+            pendingSave = SAVE_EXECUTOR.submit(() -> writeSnapshot(target, snapshot));
+            return pendingSave;
+        }
+    }
+
     public static void save(MinecraftServer server) {
-        File file = new File(server.getWorldPath(LevelResource.ROOT).toFile(), "vcoins_market.json");
-        try (FileWriter writer = new FileWriter(file)) {
-            long now = Instant.now().getEpochSecond();
-            Map<String, ItemSaveRecord> itemsMap = new HashMap<>();
-            for (Map.Entry<String, MarketItemState> entry : serverItemStates.entrySet()) {
-                int decayed = getDecayedVolume(entry.getValue(), now);
-                if (decayed != 0) {
-                    itemsMap.put(entry.getKey(), new ItemSaveRecord(decayed, now));
-                }
-            }
-            MarketSaveData data = new MarketSaveData(now, itemsMap);
-            GSON.toJson(data, writer);
-        } catch (IOException e) {
-            VCoinsMod.LOGGER.error("Failed to save market engine data: {}", e.getMessage());
+        if (server == null) return;
+        saveAsync(server.getWorldPath(LevelResource.ROOT).resolve("vcoins_market.json"));
+    }
+
+    public static void saveAndFlush(MinecraftServer server) {
+        if (server == null) return;
+        awaitFuture(saveAsync(server.getWorldPath(LevelResource.ROOT).resolve("vcoins_market.json")));
+    }
+
+    static void awaitPendingSave() {
+        Future<?> future;
+        synchronized (SAVE_LOCK) {
+            future = pendingSave;
+        }
+        awaitFuture(future);
+    }
+
+    private static void awaitFuture(Future<?> future) {
+        if (future == null) return;
+        try {
+            future.get(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            VCoinsMod.LOGGER.error("Interrupted while waiting for market save: {}", e.getMessage());
+        } catch (Exception e) {
+            VCoinsMod.LOGGER.error("Failed while waiting for market save: {}", e.getMessage());
         }
     }
 

@@ -116,7 +116,7 @@ public final class VFortunaScreen extends VeloriaContainerScreen<VFortunaMenu> {
         super.extractBackground(g, mx, my, delta);
         int x = leftPos, y = topPos, tier = menu.value(1);
         boolean active = menu.value(0) == 1;
-        g.blit(RenderPipelines.GUI_TEXTURED, TABLE, x, y, 0f, 0f, imageWidth, imageHeight, 1536, 1024, 1536, 1024);
+        g.blit(RenderPipelines.GUI_TEXTURED, TABLE, x, y, 0f, 0f, imageWidth, imageHeight, 1, 1, 1, 1);
         g.centeredText(font, Component.translatable("fortuna.title"), x + 177, y + 17, 0xFFFFDA8A);
         long balance = minecraft.player == null ? 0 : VCoinsState.getClientCoins(minecraft.player.getUUID());
         g.centeredText(font, Component.translatable("fortuna.balance", String.format(java.util.Locale.ROOT, "%,d", balance)), x + 177, y + 34, 0xFFCDC2D9);

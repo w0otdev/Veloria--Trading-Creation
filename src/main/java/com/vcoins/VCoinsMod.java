@@ -67,7 +67,7 @@ public class VCoinsMod implements ModInitializer {
 
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
             VMarketSimulator.stop();
-            VMarketEngine.save(server);
+            VMarketEngine.saveAndFlush(server);
         });
 
         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.register(server -> {

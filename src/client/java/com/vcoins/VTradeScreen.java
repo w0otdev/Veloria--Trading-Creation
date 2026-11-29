@@ -53,7 +53,11 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
             ShopCategory.BUYBACK
     };
 
+    private static final Component TITLE_LABEL = Component.translatable("vcoins.title");
+    private static final Component INVENTORY_LABEL = Component.translatable("vcoins.inventory");
+
     private EditBox searchBox;
+    private ItemStack[] tabIconStacks;
     private ShopCategory selectedCategory = ShopCategory.ALL;
     private float scrollPosition;
     private boolean scrolling;
@@ -73,6 +77,10 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
     @Override
     protected void init() {
         super.init();
+        this.tabIconStacks = new ItemStack[TABS.length];
+        for (int i = 0; i < TABS.length; i++) {
+            this.tabIconStacks[i] = new ItemStack(getTabIcon(TABS[i]));
+        }
 
         this.searchBox = new EditBox(this.font, this.leftPos + 112, this.topPos + 6, 110, 15,
                 Component.translatable("vcoins.search"));
@@ -187,7 +195,7 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
         extractor.fill(this.leftPos + 12, this.topPos + 149, this.leftPos + 224, this.topPos + 150, 0x22D4AF37);
 
         // Player Inventory label
-        extractor.text(this.font, Component.translatable("vcoins.inventory"),
+        extractor.text(this.font, INVENTORY_LABEL,
                 this.leftPos + PLAYER_X, this.topPos + 153, 0xFFC8A96E, false);
         VeloriaMenuEffects.draw(extractor, this.leftPos, this.topPos, this.imageWidth, this.imageHeight);
     }
@@ -210,7 +218,7 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
         if (slot.index < VTradeScreenHandler.SHOP_SLOT_COUNT && slot.hasItem()
                 && selectedCategory != ShopCategory.BUYBACK) {
             var trend = VMarketEngine.getTrend(slot.getItem());
-            extractor.text(this.font, Component.literal(trend.getArrow()).withStyle(trend.direction().getColor()),
+            extractor.text(this.font, trend.getArrowComponent(),
                     slot.x + 11, slot.y, 0xFFFFFFFF, true);
         }
         if (slot.index < VTradeScreenHandler.SHOP_SLOT_COUNT && purchaseConfirm.isSlotPending(slot.index)) {
@@ -220,7 +228,7 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
 
     private void drawPanel(GuiGraphicsExtractor extractor) {
         InventoryTextures.panel(extractor, this.leftPos, this.topPos, this.imageWidth, this.imageHeight);
-        extractor.text(this.font, Component.translatable("vcoins.title"), this.leftPos + 18, this.topPos + 9, 0xFFD4AF37, false);
+        extractor.text(this.font, TITLE_LABEL, this.leftPos + 18, this.topPos + 9, 0xFFD4AF37, false);
     }
 
     private void drawSlotGrid(GuiGraphicsExtractor extractor, int relativeX, int relativeY, int columns, int rows) {
@@ -240,8 +248,7 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
                     extractor.fill(bounds.x() + 2, bounds.y(), bounds.x() + bounds.width() - 2, bounds.y() + 2, 0xFFD4AF37);
                 }
             }
-            Item icon = getTabIcon(TABS[index]);
-            extractor.item(new ItemStack(icon), bounds.x() + 5, bounds.y() + 6);
+            extractor.item(this.tabIconStacks[index], bounds.x() + 5, bounds.y() + 6);
         }
     }
 

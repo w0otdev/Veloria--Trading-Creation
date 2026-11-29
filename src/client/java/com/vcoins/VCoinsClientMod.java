@@ -15,7 +15,7 @@ public class VCoinsClientMod implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
-        System.out.println("Initializing Veloria client...");
+        VCoinsMod.LOGGER.info("Initializing Veloria client...");
         
         VMarketEngine.registerClientThread();
         net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {

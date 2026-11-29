@@ -7,6 +7,7 @@ import java.text.Normalizer;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
@@ -14,12 +15,13 @@ import net.minecraft.world.item.ItemStack;
 
 /** Server-side search aliases work even when the server has no client language selected. */
 public final class VeloriaShopSearch {
+    private static final Pattern COMBINING_MARKS = Pattern.compile("\\p{M}+");
     private static final Map<String, String> VI = loadVietnamese();
     private VeloriaShopSearch() {}
 
     public static String normalize(String text) {
-        return Normalizer.normalize(text.toLowerCase(Locale.ROOT), Normalizer.Form.NFD)
-                .replaceAll("\\p{M}+", "").replace('đ', 'd').replace('_', ' ').strip();
+        String decomposed = Normalizer.normalize(text.toLowerCase(Locale.ROOT), Normalizer.Form.NFD);
+        return COMBINING_MARKS.matcher(decomposed).replaceAll("").replace('đ', 'd').replace('_', ' ').strip();
     }
 
     public static boolean matches(ItemStack stack, String query) {
@@ -45,8 +47,11 @@ public final class VeloriaShopSearch {
     }
 
     private static boolean named(String id, String key, String needle) {
-        return contains(id, needle) || contains(Component.translatable(key).getString(), needle)
-                || contains(VI.getOrDefault(key, ""), needle);
+        if (contains(id, needle) || contains(Component.translatable(key).getString(), needle)) {
+            return true;
+        }
+        String alias = VI.get(key);
+        return alias != null && alias.contains(needle);
     }
 
     private static boolean contains(String text, String needle) {
@@ -59,7 +64,7 @@ public final class VeloriaShopSearch {
             try (var reader = new InputStreamReader(input, StandardCharsets.UTF_8)) {
                 Map<String, String> result = new HashMap<>();
                 JsonParser.parseReader(reader).getAsJsonObject().entrySet()
-                        .forEach(entry -> result.put(entry.getKey(), entry.getValue().getAsString()));
+                        .forEach(entry -> result.put(entry.getKey(), normalize(entry.getValue().getAsString())));
                 return Map.copyOf(result);
             }
         } catch (java.io.IOException error) {
