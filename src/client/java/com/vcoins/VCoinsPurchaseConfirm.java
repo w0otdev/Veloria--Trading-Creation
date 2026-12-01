@@ -197,6 +197,15 @@ public class VCoinsPurchaseConfirm {
         return false;
     }
 
+    public void reset() {
+        pendingSlot = -1;
+        pendingBuyStack = false;
+        pendingTimestamp = 0L;
+        lastBoughtSlot = -1;
+        lastBoughtBuyStack = false;
+        lastBoughtTimestamp = 0L;
+    }
+
     public boolean isArmed() {
         return isConfirmationEnabled() && pendingSlot >= 0 && (System.currentTimeMillis() - pendingTimestamp) < TIMEOUT_MS;
     }

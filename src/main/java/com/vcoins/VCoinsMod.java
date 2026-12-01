@@ -136,13 +136,16 @@ public class VCoinsMod implements ModInitializer {
         if ("SCROLL".equals(action)) {
             try {
                 shop.setScrollOffset(Integer.parseInt(data));
+                shop.broadcastChanges();
             } catch (Exception ignored) {}
         } else if ("TAB".equals(action)) {
             try {
                 shop.setCategory(ShopCategory.valueOf(data));
+                shop.broadcastChanges();
             } catch (Exception ignored) {}
         } else if ("SEARCH".equals(action)) {
             shop.setSearchQuery(data);
+            shop.broadcastChanges();
         } else if ("SELL_ALL".equals(action)) {
             shop.sellAll();
         } else if ("DUPLICATE".equals(action)) {

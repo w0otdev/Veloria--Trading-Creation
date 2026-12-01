@@ -43,10 +43,15 @@ public class VTradeScreenHandler extends AbstractContainerMenu {
     public static final int PLAYER_INVENTORY_Y = 166;
     public static final int PLAYER_HOTBAR_Y = 224;
     private static final int MAX_BUYBACK_ENTRIES = SHOP_SLOT_COUNT;
+    private static final int STATE_MAX_ROWS = 0;
+    private static final int STATE_SCROLL_OFFSET = 1;
+    private static final int STATE_VIEW_REVISION = 2;
 
     private static final Map<UUID, LinkedList<BuybackEntry>> BUYBACK = new ConcurrentHashMap<>();
     private final net.minecraft.world.inventory.ContainerData buybackPrices =
             new net.minecraft.world.inventory.SimpleContainerData(SHOP_SLOT_COUNT * 4);
+    private final net.minecraft.world.inventory.ContainerData shopState =
+            new net.minecraft.world.inventory.SimpleContainerData(3);
 
     private final Inventory playerInventory;
     private final Player player;
@@ -63,7 +68,8 @@ public class VTradeScreenHandler extends AbstractContainerMenu {
         this.playerInventory = playerInventory;
         this.player = playerInventory.player;
         addDataSlots(buybackPrices);
-        this.creativeCatalog = buildCreativeCatalog();
+        addDataSlots(shopState);
+        this.creativeCatalog = player.level().isClientSide() ? List.of() : buildCreativeCatalog();
 
         for (int row = 0; row < SHOP_ROWS; row++) {
             for (int column = 0; column < SHOP_COLUMNS; column++) {
@@ -93,7 +99,9 @@ public class VTradeScreenHandler extends AbstractContainerMenu {
             this.addSlot(new Slot(playerInventory, column, PLAYER_X + column * 18, PLAYER_HOTBAR_Y));
         }
 
-        updateShopItems();
+        if (!player.level().isClientSide()) {
+            updateShopItems();
+        }
 
         if (this.player instanceof ServerPlayer serverPlayer) {
             VBlackMarket.syncToPlayer(serverPlayer);
@@ -162,30 +170,38 @@ public class VTradeScreenHandler extends AbstractContainerMenu {
     }
 
     public void setCategory(ShopCategory category) {
+        if (player.level().isClientSide()) return;
         this.currentCategory = category == null ? ShopCategory.ALL : category;
         this.scrollOffset = 0;
+        bumpViewRevision();
         updateShopItems();
     }
 
     public void setSearchQuery(String query) {
+        if (player.level().isClientSide()) return;
         String safeQuery = query == null ? "" : query;
         if (safeQuery.length() > 50) {
             safeQuery = safeQuery.substring(0, 50);
         }
         this.searchQuery = safeQuery.trim().toLowerCase(Locale.ROOT);
         this.scrollOffset = 0;
+        bumpViewRevision();
         updateShopItems();
     }
 
     public void setScrollOffset(int offset) {
+        if (player.level().isClientSide()) return;
         this.scrollOffset = Math.max(0, Math.min(offset, getMaxRows()));
         updateShopItems();
     }
 
     public void updateShopItems() {
+        if (player.level().isClientSide()) return;
         List<ItemStack> items = getFilteredItems();
         this.maxRows = calculateMaxRows(items.size());
         this.scrollOffset = Math.max(0, Math.min(this.scrollOffset, this.maxRows));
+        shopState.set(STATE_MAX_ROWS, Math.min(this.maxRows, Short.MAX_VALUE));
+        shopState.set(STATE_SCROLL_OFFSET, Math.min(this.scrollOffset, Short.MAX_VALUE));
         int startIndex = this.scrollOffset * SHOP_COLUMNS;
 
         shopInventory.clearContent();
@@ -217,8 +233,20 @@ public class VTradeScreenHandler extends AbstractContainerMenu {
                 .filter(receipt -> matchesSearch(receipt.stack())).toList();
     }
 
+    private void bumpViewRevision() {
+        shopState.set(STATE_VIEW_REVISION, (shopState.get(STATE_VIEW_REVISION) + 1) & 0x7FFF);
+    }
+
     public int getMaxRows() {
-        return this.maxRows;
+        return player.level().isClientSide() ? Math.max(0, shopState.get(STATE_MAX_ROWS)) : this.maxRows;
+    }
+
+    public int getScrollOffset() {
+        return player.level().isClientSide() ? Math.max(0, shopState.get(STATE_SCROLL_OFFSET)) : this.scrollOffset;
+    }
+
+    public int getViewRevision() {
+        return shopState.get(STATE_VIEW_REVISION);
     }
 
     private int calculateMaxRows(int itemCount) {

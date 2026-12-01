@@ -57,11 +57,16 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
     private static final Component INVENTORY_LABEL = Component.translatable("vcoins.inventory");
 
     private EditBox searchBox;
+    private String searchText = "";
     private ItemStack[] tabIconStacks;
     private ShopCategory selectedCategory = ShopCategory.ALL;
     private float scrollPosition;
     private boolean scrolling;
-    private int lastScrollOffset = -1;
+    private int lastScrollOffset = 0;
+    private int lastSyncedViewRevision = 0;
+    private int lastSyncedMaxRows = -1;
+    private int pendingViewSyncs = 0;
+    private long pendingViewSyncSinceMs = 0L;
 
     // View Navigation Buttons
     private Button verifyToggleButton;
@@ -82,10 +87,16 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
             this.tabIconStacks[i] = new ItemStack(getTabIcon(TABS[i]));
         }
 
+        if (this.searchBox != null) {
+            this.searchText = this.searchBox.getValue();
+        }
         this.searchBox = new EditBox(this.font, this.leftPos + 112, this.topPos + 6, 110, 15,
                 Component.translatable("vcoins.search"));
         this.searchBox.setMaxLength(50);
         this.searchBox.setHint(Component.translatable("vcoins.search"));
+        if (!this.searchText.isEmpty()) {
+            this.searchBox.setValue(this.searchText);
+        }
         this.searchBox.setResponder(this::onSearchChanged);
         this.addRenderableWidget(this.searchBox);
 
@@ -153,7 +164,59 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
         }
     }
 
+    @Override
+    protected void containerTick() {
+        super.containerTick();
+        syncScrollStateFromMenu();
+    }
+
+    private void syncScrollStateFromMenu() {
+        int maxRows = this.menu.getMaxRows();
+        int revision = this.menu.getViewRevision();
+        int serverOffset = this.menu.getScrollOffset();
+
+        if (revision != this.lastSyncedViewRevision) {
+            int delta = (revision - this.lastSyncedViewRevision) & 0x7FFF;
+            this.lastSyncedViewRevision = revision;
+            this.pendingViewSyncs = Math.max(0, this.pendingViewSyncs - delta);
+            this.lastSyncedMaxRows = maxRows;
+            this.lastScrollOffset = serverOffset;
+            this.scrollPosition = maxRows > 0 ? Math.clamp((float) serverOffset / maxRows, 0.0f, 1.0f) : 0.0f;
+            if (maxRows <= 0) {
+                this.scrolling = false;
+            }
+            return;
+        }
+
+        if (this.pendingViewSyncs > 0 && System.currentTimeMillis() - this.pendingViewSyncSinceMs > 1000L) {
+            this.pendingViewSyncs = 0;
+        }
+
+        if (maxRows != this.lastSyncedMaxRows) {
+            this.lastSyncedMaxRows = maxRows;
+            if (maxRows <= 0) {
+                this.scrollPosition = 0.0f;
+                this.lastScrollOffset = 0;
+                this.scrolling = false;
+            } else if (!this.scrolling || this.lastScrollOffset > maxRows) {
+                this.lastScrollOffset = serverOffset;
+                this.scrollPosition = Math.clamp((float) serverOffset / maxRows, 0.0f, 1.0f);
+            }
+        } else if (maxRows <= 0) {
+            this.scrollPosition = 0.0f;
+            this.lastScrollOffset = 0;
+            this.scrolling = false;
+        }
+    }
+
     private void onSearchChanged(String query) {
+        this.searchText = query;
+        this.scrollPosition = 0.0f;
+        this.scrolling = false;
+        this.lastScrollOffset = 0;
+        this.pendingViewSyncs++;
+        this.pendingViewSyncSinceMs = System.currentTimeMillis();
+        this.purchaseConfirm.reset();
         ClientPlayNetworking.send(new ShopActionPayload("SEARCH", query));
     }
 
@@ -161,12 +224,24 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
         if (this.selectedCategory == category) return;
         this.selectedCategory = category;
         this.scrollPosition = 0.0f;
-        this.lastScrollOffset = -1;
-        this.menu.setScrollOffset(0);
+        this.scrolling = false;
+        this.lastScrollOffset = 0;
+        this.pendingViewSyncs++;
+        this.pendingViewSyncSinceMs = System.currentTimeMillis();
+        this.purchaseConfirm.reset();
+        VeloriaMenuEffects.categoryChanged();
         if (this.minecraft != null) {
             this.minecraft.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK.value(), 1.0f));
         }
         ClientPlayNetworking.send(new ShopActionPayload("TAB", category.name()));
+    }
+
+    private void clearSearchFocus() {
+        if (this.getFocused() == this.searchBox) {
+            this.setFocused(null);
+        } else if (this.searchBox != null && this.searchBox.isFocused()) {
+            this.searchBox.setFocused(false);
+        }
     }
 
     @Override
@@ -221,7 +296,7 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
             extractor.text(this.font, trend.getArrowComponent(),
                     slot.x + 11, slot.y, 0xFFFFFFFF, true);
         }
-        if (slot.index < VTradeScreenHandler.SHOP_SLOT_COUNT && purchaseConfirm.isSlotPending(slot.index)) {
+        if (slot.index < VTradeScreenHandler.SHOP_SLOT_COUNT && slot.hasItem() && purchaseConfirm.isSlotPending(slot.index)) {
             purchaseConfirm.renderSlotWarningPulse(extractor, slot.x - 1, slot.y - 1, 18);
         }
     }
@@ -253,6 +328,7 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
     }
 
     private void drawScrollbar(GuiGraphicsExtractor extractor) {
+        syncScrollStateFromMenu();
         int trackX = this.leftPos + SCROLLBAR_X;
         int trackY = this.topPos + SCROLLBAR_Y;
         int maxRows = this.menu.getMaxRows();
@@ -260,7 +336,7 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
 
         InventoryTextures.recess(extractor, trackX, trackY, 12, SCROLLBAR_HEIGHT);
         int travel = SCROLLBAR_HEIGHT - SCROLL_THUMB_HEIGHT;
-        int thumbY = trackY + Math.round(this.scrollPosition * travel);
+        int thumbY = trackY + (enabled && this.pendingViewSyncs == 0 ? Math.round(this.scrollPosition * travel) : 0);
         InventoryTextures.scrollThumb(extractor, trackX, thumbY, 12, SCROLL_THUMB_HEIGHT, enabled);
     }
 
@@ -343,11 +419,14 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
         double mouseX = click.x();
         double mouseY = click.y();
 
-        for (int index = 0; index < TABS.length; index++) {
-            TabBounds bounds = getTabBounds(index);
-            if (bounds.contains(mouseX, mouseY)) {
-                selectCategory(TABS[index]);
-                return true;
+        if (click.button() == InputConstants.MOUSE_BUTTON_LEFT) {
+            for (int index = 0; index < TABS.length; index++) {
+                TabBounds bounds = getTabBounds(index);
+                if (bounds.contains(mouseX, mouseY)) {
+                    clearSearchFocus();
+                    selectCategory(TABS[index]);
+                    return true;
+                }
             }
         }
 
@@ -355,15 +434,19 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
         int trackY = this.topPos + SCROLLBAR_Y;
         if (click.button() == InputConstants.MOUSE_BUTTON_LEFT
                 && mouseX >= trackX && mouseX < trackX + 12
-                && mouseY >= trackY && mouseY < trackY + SCROLLBAR_HEIGHT
-                && this.menu.getMaxRows() > 0) {
-            this.scrolling = true;
-            updateScrollFromMouse(mouseY);
+                && mouseY >= trackY && mouseY < trackY + SCROLLBAR_HEIGHT) {
+            clearSearchFocus();
+            syncScrollStateFromMenu();
+            if (this.pendingViewSyncs == 0 && this.menu.getMaxRows() > 0) {
+                this.scrolling = true;
+                updateScrollFromMouse(mouseY);
+            }
             return true;
         }
 
         int shopSlot = getShopSlotAt(mouseX, mouseY);
         if (shopSlot >= 0) {
+            clearSearchFocus();
             if (click.button() == InputConstants.MOUSE_BUTTON_LEFT
                     || click.button() == InputConstants.MOUSE_BUTTON_RIGHT) {
                 boolean buyStack = click.button() == InputConstants.MOUSE_BUTTON_RIGHT || click.hasShiftDown();
@@ -390,6 +473,11 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
     @Override
     public boolean mouseDragged(net.minecraft.client.input.MouseButtonEvent click, double deltaX, double deltaY) {
         if (this.scrolling) {
+            syncScrollStateFromMenu();
+            if (this.pendingViewSyncs > 0 || this.menu.getMaxRows() <= 0) {
+                this.scrolling = false;
+                return true;
+            }
             updateScrollFromMouse(click.y());
             return true;
         }
@@ -407,6 +495,10 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
+        syncScrollStateFromMenu();
+        if (this.pendingViewSyncs > 0) {
+            return true;
+        }
         int maxRows = this.menu.getMaxRows();
         if (maxRows > 0 && verticalAmount != 0.0) {
             int currentOffset = Math.round(this.scrollPosition * maxRows);
@@ -428,11 +520,12 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
     }
 
     private void setScrollOffset(int offset, int maxRows) {
-        this.scrollPosition = maxRows == 0 ? 0.0f : (float) offset / maxRows;
-        if (offset == this.lastScrollOffset) return;
-        this.lastScrollOffset = offset;
-        this.menu.setScrollOffset(offset);
-        ClientPlayNetworking.send(new ShopActionPayload("SCROLL", Integer.toString(offset)));
+        int clampedOffset = maxRows <= 0 ? 0 : Math.max(0, Math.min(offset, maxRows));
+        this.scrollPosition = maxRows <= 0 ? 0.0f : (float) clampedOffset / maxRows;
+        if (clampedOffset == this.lastScrollOffset) return;
+        this.lastScrollOffset = clampedOffset;
+        this.purchaseConfirm.reset();
+        ClientPlayNetworking.send(new ShopActionPayload("SCROLL", Integer.toString(clampedOffset)));
     }
 
     private int getShopSlotAt(double mouseX, double mouseY) {
