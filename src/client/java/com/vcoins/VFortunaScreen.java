@@ -38,30 +38,43 @@ public final class VFortunaScreen extends VeloriaContainerScreen<VFortunaMenu> {
         super(menu, inventory, title, 354, 288);
         titleLabelX = inventoryLabelX = 1000;
     }
+    private static String coins(long value) { return String.format(java.util.Locale.ROOT, "%,d", value); }
     private Button button(String key, int x, int y, int w, Runnable action) {
         return addRenderableWidget(VeloriaButton.create(Component.translatable(key), b -> action.run())
                 .bounds(leftPos + x, topPos + y, w, 18).build());
+    }
+    /** "6× Diamond Block" — the plain item, without the Fortuna relic prefix. */
+    private static Component amountLabel(net.minecraft.world.item.ItemStack stack) {
+        return Component.literal(stack.getCount() + "× ").append(stack.getItem().getDefaultInstance().getHoverName());
     }
     @Override protected void init() {
         super.init(); starts.clear(); redeem.clear();
         button("fortuna.back", 16, 12, 48, () -> ClientPlayNetworking.send(new OpenShopPayload()));
         for (int i = 0; i < 3; i++) {
             final int index = i;
-            Button b = button("fortuna.charm." + i, 18 + i * 107, 193, 103, () -> selectedCharm = index);
+            Button b = button("fortuna.charm." + i, 18 + i * 107, 193, 103, () -> { selectedCharm = index; updateButtons(); });
             b.setTooltip(Tooltip.create(Component.translatable("fortuna.charm.tip." + i)));
             starts.add(b);
         }
         start = button("fortuna.start", 73, 217, 208, () -> send(selectedCharm));
-        risk = button("fortuna.risk", 183, 217, 153, () -> send(3));
         cash = button("fortuna.cash", 18, 217, 153, () -> send(4));
+        risk = button("fortuna.risk", 183, 217, 153, () -> send(3));
         charm = button("fortuna.use", 93, 193, 168, () -> send(5));
+        charm.setTooltip(Tooltip.create(Component.translatable("fortuna.charm.tip.2")));
         for (int i = 0; i < 3; i++) {
             final int action = 6 + i;
-            redeem.add(button("fortuna.redeem." + i, 18 + i * 107, 255, 103, () -> send(action)));
+            Button b = button("fortuna.redeem", 18 + i * 107, 255, 103, () -> send(action));
+            if (minecraft != null && minecraft.player != null) {
+                FortunaRun redemption = new FortunaRun(); redemption.choices[3] = i;
+                var stack = VFortuna.reward(redemption, 3, minecraft.player.registryAccess());
+                b.setMessage(amountLabel(stack));
+                b.setTooltip(Tooltip.create(Component.translatable("fortuna.redeem.tip",
+                        VFortuna.REDEEM, amountLabel(stack), coins(VFortuna.marketValue(stack)))));
+            }
+            redeem.add(b);
         }
         button("fortuna.skip", 287, 12, 49, () -> { effectStart = 0; updateButtons(); });
         start.setTooltip(Tooltip.create(Component.translatable("fortuna.rules")));
-        for (Button b : redeem) b.setTooltip(Tooltip.create(Component.translatable("fortuna.redeem.tip")));
         updateButtons();
     }
     private void send(int action) {
@@ -95,6 +108,7 @@ public final class VFortunaScreen extends VeloriaContainerScreen<VFortunaMenu> {
     }
     private void updateButtons() {
         boolean active = menu.value(0) == 1;
+        int tier = menu.value(1);
         boolean ready = !pending && System.currentTimeMillis() - sentAt >= 550
                 && (VCoinsPurchaseConfirm.isReducedMotion() || System.currentTimeMillis() - effectStart >= 700);
         for (int i = 0; i < starts.size(); i++) {
@@ -102,15 +116,22 @@ public final class VFortunaScreen extends VeloriaContainerScreen<VFortunaMenu> {
             b.setMessage(Component.literal(i == selectedCharm ? "◆ " : "").append(Component.translatable("fortuna.charm." + i)));
         }
         start.visible = !active;
-        start.setMessage(Component.translatable("fortuna.start", String.format(java.util.Locale.ROOT, "%,d", menu.entryPrice())));
+        start.setMessage(Component.translatable("fortuna.start", coins(menu.entryPrice())));
         start.active = ready && menu.entryPrice() > 0 && minecraft.player != null && VCoinsState.getClientCoins(minecraft.player.getUUID()) >= menu.entryPrice();
-        risk.visible = cash.visible = charm.visible = active;
-        risk.active = ready && menu.value(1) < 5;
+        risk.visible = cash.visible = active;
         cash.active = ready;
-        charm.active = ready && menu.value(3) == 0 && menu.value(1) < 5;
-        charm.setMessage(Component.translatable(menu.value(3) == 1 ? "fortuna.used" : "fortuna.charm." + menu.value(2)));
-        charm.setTooltip(Tooltip.create(Component.translatable("fortuna.charm.tip." + menu.value(2))));
-        for (Button b : redeem) b.active = ready && !active && menu.value(5) >= VFortuna.REDEEM;
+        risk.active = ready && tier < 5;
+        risk.setMessage(tier < 5 ? Component.translatable("fortuna.risk", tier + 1, FortunaRun.CHANCES[tier])
+                : Component.translatable("fortuna.risk.done"));
+        // Only the reroll charm needs a button; shards and foresight work by themselves.
+        boolean reroll = menu.value(2) == FortunaRun.CHARM_REROLL;
+        charm.visible = active && reroll;
+        charm.active = ready && menu.value(3) == 0 && tier < 5;
+        charm.setMessage(Component.translatable(menu.value(3) == 1 ? "fortuna.used" : "fortuna.use"));
+        for (Button b : redeem) {
+            b.visible = !active;
+            b.active = ready && menu.value(5) >= VFortuna.REDEEM;
+        }
     }
     @Override public void extractBackground(GuiGraphicsExtractor g, int mx, int my, float delta) {
         super.extractBackground(g, mx, my, delta);
@@ -142,9 +163,11 @@ public final class VFortunaScreen extends VeloriaContainerScreen<VFortunaMenu> {
             g.centeredText(font, Component.literal(gateText), bx + bw / 2, y + 56, color);
         }
 
-        // Left Card (Your Stake) and Right Card (Next Reward)
-        card(g, x + 30, y + 76, tier, "fortuna.current", active);
-        card(g, x + 236, y + 76, Math.min(5, tier + 1), "fortuna.next", active && tier < 5);
+        // Left card: what "Stop & claim" pays now. Right card: what winning the next gate pays.
+        card(g, x + 30, y + 76, tier, Component.translatable("fortuna.current"), active);
+        card(g, x + 236, y + 76, Math.min(5, tier + 1),
+                tier < 5 ? Component.translatable("fortuna.next", tier + 1) : Component.translatable("fortuna.next.none"),
+                active && tier < 5);
 
         // Center Altar & Astrolabe VFX
         double seconds = System.currentTimeMillis() / 1000.0;
@@ -152,13 +175,34 @@ public final class VFortunaScreen extends VeloriaContainerScreen<VFortunaMenu> {
         long elapsed = System.currentTimeMillis() - effectStart;
         renderCenterAltar(g, x + 177, y + 118, tier, active, elapsed, motion, seconds);
 
-        if (active && menu.value(4) > 0) g.centeredText(font, Component.translatable("fortuna.anchored", menu.value(4) - 1), x + 177, y + 164, 0xFF89E0CE);
-        else if (active && menu.value(2) == 1 && menu.value(3) == 1 && tier < 4) {
-            var future = menu.preview(tier + 2);
-            g.centeredText(font, Component.literal(font.plainSubstrByWidth(Component.translatable("fortuna.future", future.getHoverName()).getString(), 310)), x + 177, y + 164, 0xFF89E0CE);
+        int charmId = menu.value(2);
+        Component info;
+        Component status;
+        if (active) {
+            if (menu.value(4) > 0) info = Component.translatable("fortuna.anchored", menu.value(4) - 1);
+            else if (charmId == FortunaRun.CHARM_FORESIGHT) info = tier < 4
+                    ? Component.translatable("fortuna.future", tier + 2, menu.preview(tier + 2).getHoverName())
+                    : Component.translatable("fortuna.charm.short.1");
+            else if (charmId == FortunaRun.CHARM_SHARDS) info = tier < 5
+                    ? Component.translatable("fortuna.shard.info", FortunaRun.fragmentsFor(tier, charmId), FortunaRun.fragmentsFor(tier, -1))
+                    : Component.translatable("fortuna.charm.short.0");
+            else info = Component.translatable(menu.value(3) == 1 ? "fortuna.reroll.used" : "fortuna.reroll.ready");
+            status = tier < 5
+                    ? Component.translatable("fortuna.odds", tier + 1, FortunaRun.CHANCES[tier], FortunaRun.fragmentsFor(tier, charmId))
+                    : Component.translatable("fortuna.final");
+        } else {
+            info = Component.translatable("fortuna.result." + menu.value(6));
+            status = Component.translatable("fortuna.selected", Component.translatable("fortuna.charm." + selectedCharm),
+                    Component.translatable("fortuna.charm.short." + selectedCharm));
+            // Highlight the chosen charm so the selection is obvious without reading tooltips.
+            Button chosen = starts.get(selectedCharm);
+            InventoryTextures.frame(g, chosen.getX() - 2, chosen.getY() - 2, chosen.getWidth() + 4, chosen.getHeight() + 4, 0xFFFFD36B);
+            InventoryTextures.frame(g, chosen.getX() - 1, chosen.getY() - 1, chosen.getWidth() + 2, chosen.getHeight() + 2, 0x99FFD36B);
         }
-        Component status = Component.translatable(active ? (tier == 5 ? "fortuna.final" : "fortuna.odds") : "fortuna.result." + menu.value(6), active && tier < 5 ? FortunaRun.CHANCES[tier] : 0);
-        g.centeredText(font, status, x + 177, y + 181, menu.value(6) == 3 ? 0xFFFF9B9B : (tier == 5 ? 0xFFFFD700 : 0xFFE5D2A7));
+        g.centeredText(font, Component.literal(font.plainSubstrByWidth(info.getString(), 320)), x + 177, y + 170,
+                !active && menu.value(6) == 3 ? 0xFFFF9B9B : 0xFF89E0CE);
+        g.centeredText(font, Component.literal(font.plainSubstrByWidth(status.getString(), 320)), x + 177, y + 181,
+                active && tier == 5 ? 0xFFFFD700 : 0xFFE5D2A7);
         g.centeredText(font, Component.translatable("fortuna.fragments", menu.value(5), VFortuna.REDEEM), x + 177, y + 243, 0xFFAFA0C8);
     }
 
@@ -262,12 +306,12 @@ public final class VFortunaScreen extends VeloriaContainerScreen<VFortunaMenu> {
         g.fill(x + w - 1, y + 1, x + w, y + h - 1, color);
     }
 
-    private void card(GuiGraphicsExtractor g, int x, int y, int tier, String label, boolean show) {
+    private void card(GuiGraphicsExtractor g, int x, int y, int tier, Component label, boolean show) {
         long elapsed = System.currentTimeMillis() - effectStart;
         boolean flip = !VCoinsPurchaseConfirm.isReducedMotion() && elapsed >= 0 && elapsed < 700;
         int cardX = x + (88 - CARD_W) / 2, cardY = y + 12;
         int style = tier >= 5 ? 2 : (tier >= 3 ? 1 : 0);
-        g.centeredText(font, Component.translatable(label), x + 44, y, 0xFFCCC0D8);
+        g.centeredText(font, Component.literal(font.plainSubstrByWidth(label.getString(), 104)), x + 44, y, 0xFFCCC0D8);
         g.pose().pushMatrix();
         if (flip) {
             float scale = Math.max(0.05f, Math.abs((float)Math.cos(elapsed / 700.0 * Math.PI)));
@@ -289,9 +333,14 @@ public final class VFortunaScreen extends VeloriaContainerScreen<VFortunaMenu> {
             double time = System.currentTimeMillis() / 1000.0;
             VeloriaCardVfx.ambient(g, cardX, cardY, time, 0.90f, 0f, false, style == 2);
         }
-        if (show) g.centeredText(font,
-                Component.literal(font.plainSubstrByWidth(menu.preview(tier).getHoverName().getString(), 98)),
-                x + 44, cardY + CARD_H + 3, 0xFFE4D6B7);
+        if (show) {
+            var stack = menu.preview(tier);
+            g.centeredText(font, Component.literal(font.plainSubstrByWidth(amountLabel(stack).getString(), 104)),
+                    x + 44, cardY + CARD_H + 3, 0xFFE4D6B7);
+            // Same reference price as the market, so players can compare the reward with the fee.
+            g.centeredText(font, Component.translatable("fortuna.value", coins(VFortuna.marketValue(stack))),
+                    x + 44, cardY + CARD_H + 13, 0xFF9FD8A0);
+        }
     }
     @Override protected void extractLabels(GuiGraphicsExtractor g, int mx, int my) {}
     @Override protected void extractTooltip(GuiGraphicsExtractor g, int mx, int my) {

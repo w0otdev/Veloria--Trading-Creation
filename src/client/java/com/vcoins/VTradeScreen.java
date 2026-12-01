@@ -410,8 +410,25 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
             }
         }
 
-        extractor.setTooltipForNextFrame(this.font, tooltip, stack.getTooltipImage(), mouseX, mouseY,
+        extractor.setTooltipForNextFrame(this.font, tooltip, withPriceChart(slot, stack), mouseX, mouseY,
                 stack.get(net.minecraft.core.component.DataComponents.TOOLTIP_STYLE), true);
+    }
+
+    /**
+     * Adds the hover price chart for shop and inventory items with a live market price. Only the
+     * hovered item is ever requested; Ctrl switches between the 4-minute and 2-hour ranges.
+     */
+    private java.util.Optional<net.minecraft.world.inventory.tooltip.TooltipComponent> withPriceChart(Slot slot, ItemStack stack) {
+        var image = stack.getTooltipImage();
+        if (image.isPresent()) return image;
+        boolean shopSlot = slot.index < VTradeScreenHandler.SHOP_SLOT_COUNT;
+        if (shopSlot && selectedCategory == ShopCategory.BUYBACK) return image;
+        long reference = VCoinsPricing.getReferencePrice(stack);
+        if (reference <= 0L) return image;
+        String key = VCoinsPricing.getMarketKey(stack);
+        boolean longRange = this.minecraft != null && this.minecraft.hasControlDown();
+        return java.util.Optional.of(new PriceChartTooltip(PriceHistoryClient.poll(key), reference,
+                VCoinsPricing.getPrice(stack), longRange));
     }
 
     @Override

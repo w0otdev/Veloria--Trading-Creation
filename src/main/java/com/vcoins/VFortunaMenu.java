@@ -33,7 +33,7 @@ public final class VFortunaMenu extends AbstractContainerMenu {
         FortunaRun r = VFortuna.run(inventory.player.getUUID());
         int[] values = {r.active ? 1 : 0, r.tier, r.charm, r.used ? 1 : 0, r.anchor + 1, r.fragments, r.result, r.revision & 32767};
         for (int i = 0; i < values.length; i++) state.set(i, values[i]);
-        int visibleThrough = r.tier + (r.charm == 1 && r.used ? 2 : 1);
+        int visibleThrough = r.tier + (r.charm == FortunaRun.CHARM_FORESIGHT ? 2 : 1);
         for (int i = 0; i < 6; i++) state.set(8 + i,
                 r.active && i >= r.tier && i <= visibleThrough ? r.choices[i] : 0);
     }

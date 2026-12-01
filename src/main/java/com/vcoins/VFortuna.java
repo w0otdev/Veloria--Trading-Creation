@@ -21,68 +21,75 @@ public final class VFortuna {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final Map<UUID, FortunaRun> RUNS = new HashMap<>();
     private static final java.util.Random RANDOM = new java.security.SecureRandom();
+    /*
+     * Reward table priced from the market reference price (VCoinsPricing), entry fee 200k.
+     * Every tier's three variants are worth roughly the same, and each tier is worth more
+     * than the previous one:
+     *   tier 0 ~140k · tier 1 ~180k · tier 2 ~290k · tier 3 ~580k · tier 4 ~2.1M · tier 5 ~30M
+     * With the advertised odds an optimal player gets back ~85-95% of the fee in market value,
+     * so the pact is a fair gamble rather than a jackpot or a scam. FortunaTest enforces this.
+     */
     private static final Item[][] POOL = {
-        {Items.GOLDEN_APPLE, Items.ENDER_PEARL, Items.EXPERIENCE_BOTTLE}, // tier 0
-        {Items.DIAMOND, Items.EMERALD_BLOCK, Items.GOLDEN_CARROT},       // tier 1
-        {Items.ENCHANTED_GOLDEN_APPLE, Items.GOLDEN_APPLE, Items.TOTEM_OF_UNDYING}, // tier 2
-        {Items.DIAMOND_BLOCK, Items.RECOVERY_COMPASS, Items.TOTEM_OF_UNDYING}, // tier 3
-        {Items.DIAMOND_PICKAXE, Items.DIAMOND_SWORD, Items.DIAMOND_CHESTPLATE}, // tier 4
-        {Items.DIAMOND_SWORD, Items.NETHERITE_CHESTPLATE, Items.DIAMOND_PICKAXE} // tier 5: phase cuối!
+        {Items.DIAMOND, Items.EXPERIENCE_BOTTLE, Items.GOLDEN_CARROT},
+        {Items.TOTEM_OF_UNDYING, Items.DIAMOND_BLOCK, Items.GOLDEN_APPLE},
+        {Items.DIAMOND_BLOCK, Items.SHULKER_SHELL, Items.EXPERIENCE_BOTTLE},
+        {Items.DIAMOND_BLOCK, Items.SHULKER_SHELL, Items.GOLDEN_APPLE},
+        {Items.DIAMOND_PICKAXE, Items.DIAMOND_SWORD, Items.DIAMOND_CHESTPLATE},
+        {Items.NETHERITE_SWORD, Items.NETHERITE_CHESTPLATE, Items.NETHERITE_PICKAXE}
+    };
+    private static final int[][] COUNTS = {
+        {14, 14, 14},
+        {1, 2, 1},
+        {3, 4, 28},
+        {6, 7, 4},
+        {1, 1, 1},
+        {1, 1, 1}
     };
     public static FortunaRun run(UUID id) { return RUNS.computeIfAbsent(id, ignored -> new FortunaRun()); }
     public static boolean isReward(ItemStack stack) {
         return stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag().getBooleanOr("fortuna", false);
     }
+    /** Market value of a whole reward stack, using the same reference price as the shop. */
+    public static long marketValue(ItemStack stack) {
+        long unit = VCoinsPricing.getBlackMarketReferencePrice(stack);
+        return unit <= 0 ? 0L : unit * stack.getCount();
+    }
     public static ItemStack reward(FortunaRun run, int tier, net.minecraft.core.HolderLookup.Provider registries) {
-        int count = switch (tier) {
-            case 0 -> (run.choices[tier] == 0 ? 8 : (run.choices[tier] == 1 ? 16 : 32));
-            case 1 -> (run.choices[tier] == 0 ? 12 : (run.choices[tier] == 1 ? 8 : 32));
-            case 2 -> (run.choices[tier] == 0 ? 2 : (run.choices[tier] == 1 ? 16 : 1));
-            case 3 -> (run.choices[tier] == 0 ? 4 : (run.choices[tier] == 1 ? 1 : 2));
-            default -> 1;
-        };
-        ItemStack stack = new ItemStack(POOL[tier][run.choices[tier]], count);
+        int variant = run.choices[tier];
+        ItemStack stack = new ItemStack(POOL[tier][variant], COUNTS[tier][variant]);
         CompoundTag tag = new CompoundTag(); tag.putBoolean("fortuna", true);
         stack.set(DataComponents.CUSTOM_DATA, CustomData.of(tag));
         stack.set(DataComponents.LORE, new net.minecraft.world.item.component.ItemLore(List.of(
                 Component.translatable("fortuna.bound").withStyle(net.minecraft.ChatFormatting.DARK_PURPLE))));
+        var enchants = registries.lookupOrThrow(net.minecraft.core.registries.Registries.ENCHANTMENT);
+        java.util.function.BiConsumer<net.minecraft.resources.ResourceKey<net.minecraft.world.item.enchantment.Enchantment>, Integer> enchant =
+                (key, level) -> stack.enchant(enchants.getOrThrow(key), level);
         if (tier == 4) {
-            var enchants = registries.lookupOrThrow(net.minecraft.core.registries.Registries.ENCHANTMENT);
-            var key = switch (run.choices[tier]) {
+            enchant.accept(switch (variant) {
                 case 0 -> net.minecraft.world.item.enchantment.Enchantments.EFFICIENCY;
                 case 1 -> net.minecraft.world.item.enchantment.Enchantments.SHARPNESS;
                 default -> net.minecraft.world.item.enchantment.Enchantments.PROTECTION;
-            };
-            stack.enchant(enchants.getOrThrow(key), 4);
+            }, 4);
+            enchant.accept(net.minecraft.world.item.enchantment.Enchantments.UNBREAKING, 3);
         }
         if (tier == 5) {
-            int variant = run.choices[tier];
-            if (variant == 0) { // Diamond Sword Max Enchant
-                var enchants = registries.lookupOrThrow(net.minecraft.core.registries.Registries.ENCHANTMENT);
-                stack.enchant(enchants.getOrThrow(net.minecraft.world.item.enchantment.Enchantments.SHARPNESS), 5);
-                stack.enchant(enchants.getOrThrow(net.minecraft.world.item.enchantment.Enchantments.UNBREAKING), 3);
-                stack.enchant(enchants.getOrThrow(net.minecraft.world.item.enchantment.Enchantments.MENDING), 1);
-                stack.enchant(enchants.getOrThrow(net.minecraft.world.item.enchantment.Enchantments.LOOTING), 3);
-                stack.enchant(enchants.getOrThrow(net.minecraft.world.item.enchantment.Enchantments.FIRE_ASPECT), 2);
-                stack.enchant(enchants.getOrThrow(net.minecraft.world.item.enchantment.Enchantments.SWEEPING_EDGE), 3);
-            } else if (variant == 1) { // Netherite Chestplate, no enchant, durability 20-90%
-                int maxDmg = stack.getMaxDamage();
-                float durPct = 0.20f + ((run.revision * 31 + run.choices[tier] * 17 + 42) % 71) / 100.0f;
-                int damage = Math.max(1, Math.round(maxDmg * (1.0f - durPct)));
-                stack.setDamageValue(damage);
-            } else { // Diamond Pickaxe Max Enchant
-                var enchants = registries.lookupOrThrow(net.minecraft.core.registries.Registries.ENCHANTMENT);
-                stack.enchant(enchants.getOrThrow(net.minecraft.world.item.enchantment.Enchantments.EFFICIENCY), 5);
-                stack.enchant(enchants.getOrThrow(net.minecraft.world.item.enchantment.Enchantments.FORTUNE), 3);
-                stack.enchant(enchants.getOrThrow(net.minecraft.world.item.enchantment.Enchantments.UNBREAKING), 3);
-                stack.enchant(enchants.getOrThrow(net.minecraft.world.item.enchantment.Enchantments.MENDING), 1);
+            if (variant == 0) { // Netherite sword, max enchant
+                enchant.accept(net.minecraft.world.item.enchantment.Enchantments.SHARPNESS, 5);
+                enchant.accept(net.minecraft.world.item.enchantment.Enchantments.LOOTING, 3);
+                enchant.accept(net.minecraft.world.item.enchantment.Enchantments.FIRE_ASPECT, 2);
+                enchant.accept(net.minecraft.world.item.enchantment.Enchantments.SWEEPING_EDGE, 3);
+            } else if (variant == 1) { // Netherite chestplate
+                enchant.accept(net.minecraft.world.item.enchantment.Enchantments.PROTECTION, 4);
+            } else { // Netherite pickaxe
+                enchant.accept(net.minecraft.world.item.enchantment.Enchantments.EFFICIENCY, 5);
+                enchant.accept(net.minecraft.world.item.enchantment.Enchantments.FORTUNE, 3);
             }
+            enchant.accept(net.minecraft.world.item.enchantment.Enchantments.UNBREAKING, 3);
+            enchant.accept(net.minecraft.world.item.enchantment.Enchantments.MENDING, 1);
         }
         if (tier >= 3) {
             stack.set(DataComponents.CUSTOM_NAME, Component.translatable("fortuna.relic." + tier, stack.getHoverName()));
-            if (!(tier == 5 && run.choices[tier] == 1)) {
-                stack.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
-            }
+            stack.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
         }
         return stack;
     }
@@ -109,11 +116,12 @@ public final class VFortuna {
             }
             VCoinsState.removeCoins(player.getUUID(), entry); r.start(action, RANDOM);
         } else if (action == 3 && r.active && r.tier < 5) {
+            // anchor >= 0 only exists in pacts saved before the Anchor charm was retired.
             if (!r.risk(RANDOM.nextInt(100)) && r.anchor >= 0) give(player, reward(r, r.anchor, player.registryAccess()));
         } else if (action == 4 && r.active) {
             r.claim(); give(player, reward(r, r.tier, player.registryAccess()));
-        } else if (action == 5 && r.active && !r.used && r.tier < 5) {
-            r.useCharm(RANDOM);
+        } else if (action == 5 && r.useCharm(RANDOM)) {
+            // Reroll applied server-side; nothing else to hand out.
         } else if (action >= 6 && action <= 8 && !r.active && r.fragments >= REDEEM) {
             r.redeem(REDEEM);
             FortunaRun redemption = new FortunaRun(); redemption.choices[3] = action - 6;

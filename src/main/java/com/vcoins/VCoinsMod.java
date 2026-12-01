@@ -50,6 +50,15 @@ public class VCoinsMod implements ModInitializer {
         PayloadTypeRegistry.clientboundPlay().register(VCoinsSyncPayload.ID, VCoinsSyncPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(BlackMarketSyncPayload.ID, BlackMarketSyncPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(MarketSyncPayload.ID, MarketSyncPayload.CODEC);
+        PayloadTypeRegistry.clientboundPlay().register(PriceHistoryPayload.ID, PriceHistoryPayload.CODEC);
+
+        // Hover price chart: clients pull one item's history on demand (rate-limited, off-tick).
+        PayloadTypeRegistry.serverboundPlay().register(PriceHistoryRequestPayload.ID, PriceHistoryRequestPayload.CODEC);
+        ServerPlayNetworking.registerGlobalReceiver(PriceHistoryRequestPayload.ID, (payload, context) ->
+                context.server().execute(() ->
+                        VMarketHistory.handleRequest(context.server(), context.player(), payload.key())));
+        net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents.DISCONNECT.register((handler, server) ->
+                VMarketHistory.forgetPlayer(handler.getPlayer().getUUID()));
 
         // Register commands
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
@@ -62,7 +71,7 @@ public class VCoinsMod implements ModInitializer {
             VCoinsPricing.ensureInitialized();
             VCoinsPricing.calculateRecipes(server);
             VMarketEngine.load(server);
-            VMarketSimulator.start(server); // Ghost market — 10 000 phantom traders
+            VMarketSimulator.start(server); // Ghost market — 120 000 phantom traders + price history sampler
         });
 
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {

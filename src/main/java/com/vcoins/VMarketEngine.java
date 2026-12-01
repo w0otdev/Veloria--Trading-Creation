@@ -41,6 +41,7 @@ public class VMarketEngine {
     public static final double MIN_MULTIPLIER = FarmMetaCycle.MIN_MULTIPLIER;
     public static final double MAX_MULTIPLIER = FarmMetaCycle.MAX_MULTIPLIER;
     public static final double HALF_LIFE_SECONDS = 1800.0; // 30 minutes mean-reversion half-life
+    private static final double DECAY_PER_SECOND = Math.log(2.0) / HALF_LIFE_SECONDS;
 
     private static final long KEY_ONLY_REF = -1L;
     private static final long PLAIN_STACK_REF = -2L;
@@ -211,8 +212,8 @@ public class VMarketEngine {
         if (elapsed <= 0) {
             return baseVol;
         }
-        double halfLives = (double) elapsed / HALF_LIFE_SECONDS;
-        return baseVol * Math.pow(0.5, halfLives);
+        // exp(-λt) == 0.5^(t / halfLife), without the general-purpose pow.
+        return baseVol * Math.exp(-DECAY_PER_SECOND * elapsed);
     }
 
     public static int getDecayedVolume(MarketItemState state, long nowEpoch) {
@@ -229,10 +230,13 @@ public class VMarketEngine {
     }
 
     public static double calculateVolumeModifier(int volume, long basePrice) {
+        return volume == 0 ? 0.0 : volumeModifierForDepth(volume, calculateMarketDepth(basePrice));
+    }
+
+    static double volumeModifierForDepth(int volume, int depth) {
         if (volume == 0) {
             return 0.0;
         }
-        int depth = calculateMarketDepth(basePrice);
         double ratio = (double) volume / (double) depth;
         double absRatio = Math.abs(ratio);
         // Progressive elasticity: routine 1-2 item trades barely budge quotes while bulk stacks,
@@ -247,6 +251,12 @@ public class VMarketEngine {
         return state == null ? 0 : calculateVolumeModifier(getDecayedVolume(state, nowEpoch), basePrice);
     }
 
+    /** Server-side variant for the simulator, which already knows each item's market depth. */
+    static double getServerVolumeModifier(String key, int depth, long nowEpoch) {
+        MarketItemState state = serverItemStates.get(key);
+        return state == null ? 0 : volumeModifierForDepth(getDecayedVolume(state, nowEpoch), depth);
+    }
+
     public static double getMultiplier(String key) {
         return multiplierAt(key, getEffectiveEpochSecond(), false);
     }
@@ -258,9 +268,10 @@ public class VMarketEngine {
     public static double multiplierAt(String key, long epoch, boolean selling) {
         long base = VCoinsPricing.getBasePrice(key);
         if (base <= 0) return 1;
+        boolean rare = VCoinsPricing.isRareMarketItem(key);
         double volume = getVolumeModifier(key, base, epoch);
-        double ordinary = MarketCycle.withPressure(getDailyMultiplier(key, epoch), selling ? Math.min(0, volume) : volume,
-                VCoinsPricing.isRareMarketItem(key));
+        double ordinary = MarketCycle.withPressure(MarketCycle.multiplier(key, rare, epoch),
+                selling ? Math.min(0, volume) : volume, rare);
         return FarmMetaCycle.apply(key, epoch, ordinary);
     }
 
@@ -347,27 +358,21 @@ public class VMarketEngine {
     }
 
     public static void recordBuy(String itemId, int count) {
-        if (count <= 0) return;
-        long now = Instant.now().getEpochSecond();
-        serverItemStates.compute(itemId, (k, v) -> {
-            if (v == null) {
-                return new MarketItemState(count, now, count);
-            }
-            double nextExact = Math.clamp(getDecayedExactVolume(v, now) + count, -500_000_000.0, 500_000_000.0);
-            int nextRounded = (int) Math.round(nextExact);
-            return new MarketItemState(nextRounded, now, nextExact);
-        });
-        serverTrendCache.invalidateKey(itemId);
+        if (count > 0) recordNet(itemId, count);
     }
 
     public static void recordSell(String itemId, int count) {
-        if (count <= 0) return;
-        long now = Instant.now().getEpochSecond();
+        if (count > 0) recordNet(itemId, -count);
+    }
+
+    /** Applies a signed net volume and drops cached trends for this key. */
+    private static void recordNet(String itemId, int delta) {
+        long now = System.currentTimeMillis() / 1000L;
         serverItemStates.compute(itemId, (k, v) -> {
             if (v == null) {
-                return new MarketItemState(-count, now, -count);
+                return new MarketItemState(delta, now, delta);
             }
-            double nextExact = Math.clamp(getDecayedExactVolume(v, now) - count, -500_000_000.0, 500_000_000.0);
+            double nextExact = Math.clamp(getDecayedExactVolume(v, now) + delta, -500_000_000.0, 500_000_000.0);
             int nextRounded = (int) Math.round(nextExact);
             return new MarketItemState(nextRounded, now, nextExact);
         });

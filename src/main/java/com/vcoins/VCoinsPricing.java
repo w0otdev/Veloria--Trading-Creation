@@ -25,9 +25,16 @@ public class VCoinsPricing {
     private static final Map<Item, Integer> itemRarityPercents = new ConcurrentHashMap<>();
     private static volatile boolean initialized = false;
 
-    public static synchronized void ensureInitialized() {
-        if (!initialized) {
-            init();
+    public static void ensureInitialized() {
+        // Volatile fast path: this guards every price lookup on the server, client and
+        // simulator threads, so it must not take the class monitor once initialized.
+        if (initialized) {
+            return;
+        }
+        synchronized (VCoinsPricing.class) {
+            if (!initialized) {
+                init();
+            }
         }
     }
 

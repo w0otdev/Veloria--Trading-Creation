@@ -22,6 +22,7 @@ public class VCoinsClientMod implements ClientModInitializer {
             VMarketEngine.clearClientSync();
             VCoinsState.clearClientCoins();
             VBlackMarketScreen.clearClientSync();
+            PriceHistoryClient.clear();
         });
         registerScreens();
         registerKeybindings();
@@ -80,9 +81,14 @@ public class VCoinsClientMod implements ClientModInitializer {
                 VMarketEngine.applyClientSync(payload.serverEpochSecond(), payload.volumes());
             });
         });
+
+        ClientPlayNetworking.registerGlobalReceiver(PriceHistoryPayload.ID, (payload, context) ->
+                context.client().execute(() -> PriceHistoryClient.accept(payload)));
     }
 
     private static void registerTooltips() {
+        net.fabricmc.fabric.api.client.rendering.v1.ClientTooltipComponentCallback.EVENT.register(data ->
+                data instanceof PriceChartTooltip chart ? new PriceChartTooltip.Renderer(chart) : null);
         net.fabricmc.fabric.api.client.item.v1.ItemTooltipCallback.EVENT.register((stack, tooltipContext, tooltipType, lines) -> {
             VeloriaTooltip.removeDebugLines(lines, stack);
             if (VBlackMarket.isRomanGodItem(stack)) {

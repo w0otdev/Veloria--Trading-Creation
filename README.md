@@ -64,6 +64,27 @@ is offline. No offline trading process or extra save file is needed; the next qu
 uses the current time. The active families are written to the server log on startup
 and at each new window.
 
+### Price history chart
+
+Hover any shop or inventory item in the market to see its price chart inside the tooltip:
+the last **4 minutes** at 1-second resolution, or hold **Ctrl** for the last **2 hours**
+as 30-second candles (the shaded band shows each candle's high/low). The header shows the
+change over the window; the footer shows the low and high. The gold line marks the reference price.
+
+History is sampled once per second on the simulator's low-priority thread, never on the
+server tick. Clients request only the item under the cursor, at most once per second, and
+requests are rate-limited per player. A full response is about 350 bytes. History is kept
+in memory (~3 MB for the whole catalogue) and starts again when the server restarts.
+Enchanted variants get their own series the first time someone hovers them.
+
+### Simulated crowd
+
+While players are online, the market simulates **120,000 phantom traders**. Each places an
+order roughly every 6 seconds, which is about 20,000 orders per second across the whole catalogue.
+Order arrivals, buy/sell splits and lot sizes are sampled statistically, so the cost depends
+on the number of items, not the number of traders. On top of this crowd flow come whale sweeps,
+flash crashes, herding momentum, overbought/oversold reversals and timed market events.
+
 ### Trading controls
 
 | Action | Control |

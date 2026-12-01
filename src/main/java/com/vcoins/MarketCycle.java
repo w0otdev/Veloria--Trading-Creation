@@ -1,11 +1,21 @@
 package com.vcoins;
 
 import java.util.Random;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** Deterministic real-time waves shared by the server and clients. */
 public final class MarketCycle {
     private static final long DAY_SECONDS = 86400L;
     public static final double CRASH_PROBABILITY = 0.005; // 0.5% of wave troughs
+
+    /**
+     * Wave shape (trough → peak → next trough) only changes every 6–10 days per item, but quotes
+     * are read thousands of times per second. Caching it removes three {@link Random} seedings and
+     * three {@code pow} calls from every quote; the output is bit-for-bit identical.
+     */
+    private record Wave(long index, boolean rare, double trough, double peak, double nextTrough) {}
+    private static final int WAVE_CACHE_LIMIT = 16_384;
+    private static final ConcurrentHashMap<String, Wave> WAVES = new ConcurrentHashMap<>();
 
     private MarketCycle() {}
 
@@ -15,14 +25,23 @@ public final class MarketCycle {
         long shifted = epochSecond + hash % duration;
         long wave = Math.floorDiv(shifted, duration);
         double phase = Math.floorMod(shifted, duration) / (double) duration;
-        double trough = trough(hash, wave, rare);
-        double nextTrough = trough(hash, wave + 1, rare);
+        Wave shape = wave(itemId, hash, wave, rare);
+        if (phase < 0.35) return interpolate(shape.trough(), shape.peak(), phase / 0.35);
+        if (phase < 0.50) return shape.peak();
+        if (phase < 0.90) return interpolate(shape.peak(), shape.nextTrough(), (phase - 0.50) / 0.40);
+        return shape.nextTrough();
+    }
+
+    private static Wave wave(String itemId, long hash, long wave, boolean rare) {
+        Wave cached = WAVES.get(itemId);
+        if (cached != null && cached.index() == wave && cached.rare() == rare) return cached;
         Random random = random(hash, wave, 73L);
         double peak = 1.0 + (rare ? 2.0 : 3.0) * (0.05 + 0.95 * Math.pow(random.nextDouble(), 2));
-        if (phase < 0.35) return interpolate(trough, peak, phase / 0.35);
-        if (phase < 0.50) return peak;
-        if (phase < 0.90) return interpolate(peak, nextTrough, (phase - 0.50) / 0.40);
-        return nextTrough;
+        Wave computed = new Wave(wave, rare, trough(hash, wave, rare), peak, trough(hash, wave + 1, rare));
+        // Enchanted variant keys are open-ended; a full reset keeps the cache bounded.
+        if (WAVES.size() >= WAVE_CACHE_LIMIT) WAVES.clear();
+        WAVES.put(itemId, computed);
+        return computed;
     }
 
     private static double trough(long hash, long wave, boolean rare) {

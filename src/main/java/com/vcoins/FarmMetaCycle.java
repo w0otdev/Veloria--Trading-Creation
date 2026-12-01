@@ -110,16 +110,18 @@ public final class FarmMetaCycle {
     public static double apply(String key, long epochSecond, double baseline) {
         long hash = Integer.toUnsignedLong(key.hashCode());
         // Short waves keep every quoted item moving, even on the old multi-day plateaus.
-        double phase = Math.floorMod(epochSecond + hash, 113L + hash % 307L)
-                / (double) (113L + hash % 307L) * Math.PI * 2;
+        long period = 113L + hash % 307L;
+        double phase = Math.floorMod(epochSecond + hash, period) / (double) period * Math.PI * 2;
         double pulse = (1 + Math.sin(phase)) / 2;
         double bounded = Math.clamp(baseline, MIN_MULTIPLIER, MAX_MULTIPLIER);
         double ordinary = Math.clamp(bounded * (0.96 + 0.02 * pulse) + 0.02 * pulse,
                 MIN_MULTIPLIER, MAX_MULTIPLIER);
         double influence = influence(key, epochSecond);
+        if (influence == 0.0) return ordinary; // most items: no family meta this cycle
         double progress = Math.floorMod(epochSecond, CYCLE_SECONDS) / (double) CYCLE_SECONDS;
         // Zero slope at both boundaries avoids price jumps when the selected families change.
-        double envelope = Math.pow(Math.sin(Math.PI * progress), 2);
+        double sine = Math.sin(Math.PI * progress);
+        double envelope = sine * sine;
         double strength = Math.abs(influence) * envelope;
         // At the apex, short waves approach the 4x/0.05x limits without a flat plateau.
         double target = influence < 0 ? MIN_MULTIPLIER + 0.01 * pulse

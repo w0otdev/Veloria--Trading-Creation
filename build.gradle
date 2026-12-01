@@ -244,3 +244,17 @@ tasks.register('marketEngineOptimizationTest', JavaExec) {
     mainClass = 'com.vcoins.MarketEngineOptimizationTest'
 }
 tasks.named('check') { dependsOn 'marketEngineOptimizationTest' }
+
+tasks.register('priceHistoryTest', JavaExec) {
+    dependsOn marketTestClasses
+    classpath = sourceSets.marketTest.runtimeClasspath
+    mainClass = 'com.vcoins.PriceHistoryTest'
+}
+tasks.named('check') { dependsOn 'priceHistoryTest' }
+
+// Manual throughput benchmark for the market simulator (not part of check).
+tasks.register('marketSimBenchmark', JavaExec) {
+    dependsOn marketTestClasses
+    classpath = sourceSets.marketTest.runtimeClasspath
+    mainClass = 'com.vcoins.MarketSimBenchmark'
+}

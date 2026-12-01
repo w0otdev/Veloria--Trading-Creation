@@ -8,17 +8,21 @@ import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.random.RandomGenerator;
 
 /**
  * VMarketSimulator — Ghost trader + Meta event engine.
  *
- * High-volatility background order simulation replicating 10,000+ active bulk traders,
- * complemented by {@link FarmMetaCycle} in every quote:
+ * High-volatility background order simulation of 120,000 active traders continuously buying and
+ * selling the whole catalogue, complemented by {@link FarmMetaCycle} in every quote:
  *
- * ① Ghost traders (150 ms tick, 800 items/tick)
- *   Directional bulk net order flow, whale/guild shulker sweeps, flash spikes/liquidations,
- *   and per-item herding momentum. Overbought / oversold thresholds trigger profit-taking
- *   dumps and dip-buyer reversals so quotes surge, crash, and whipsaw aggressively.
+ * ① Crowd order flow (150 ms tick, 800 items/tick, every item revisited ~4×/s)
+ *   Each phantom player places an order every ~6 s (≈20,000 orders/s server-wide). Orders are
+ *   spread across items by liquidity; per visit the order count is Poisson, the buy/sell split is
+ *   binomial on the item's sentiment and order sizes are exponential lots. All of this is sampled
+ *   in aggregate, so the cost is O(items) per tick no matter how many players are simulated.
+ *   On top: whale/guild shulker sweeps, flash spikes/liquidations, per-item herding momentum, and
+ *   overbought / oversold profit-taking dumps and dip-buyer reversals.
  *
  * ② Meta event engine (rolls every 30 seconds)
  *   Autonomously spawns named market events — shortage, surplus, mania, crash, bull runs,
@@ -27,19 +31,27 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * ③ Ten-day farm metas and continuous quotes
  *   FarmMetaCycle supplies deterministic short price waves and three commodity family events
  *   per ten real days on top of ordinary pressure limits.
+ *
+ * ④ Price history sampler (1 s, same low-priority thread) feeding {@link VMarketHistory}.
  */
 final class VMarketSimulator {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("vcoins-sim");
 
-    // ── Ghost-trade tunables (10k–100k bulk-trading server) ───────────────────
+    // ── Ghost-trade tunables (100k+ bulk-trading server) ──────────────────────
 
-    private static final int    PHANTOM_PLAYER_COUNT  = 100_000;
+    static final int    PHANTOM_PLAYER_COUNT  = 120_000;
+    /** Each phantom player places one order every ~6 seconds on average. */
+    static final double ORDERS_PER_PLAYER_PER_SECOND = 1.0 / 6.0;
+    /** Expected gross order volume per second, as a share of the item's market depth. */
+    private static final double CROWD_TURNOVER    = 0.65;
+    /** Cheap, deep markets attract more orders; liquidity share ∝ depth^0.5. */
+    private static final double CROWD_POPULARITY_EXPONENT = 0.5;
     private static final long   TICK_INTERVAL_MS      = 150L;
+    private static final long   HISTORY_INTERVAL_MS   = 1_000L;
     private static final int    ITEMS_PER_TICK        = 800;
     private static final int    STACK_UNITS           = 64;
     private static final int    SHULKER_UNITS         = 1_728; // 27 stacks
-    private static final int    DOUBLE_CHEST_UNITS    = 3_456; // 54 stacks
     private static final double SENTIMENT_MACRO_AMP   = 0.24;
     private static final double SENTIMENT_PULSE_AMP   = 0.16;
     private static final double OVERBOUGHT_VOL_MOD    = 1.85;
@@ -204,6 +216,16 @@ final class VMarketSimulator {
     private static final List<ActiveMeta> activeMetas = new ArrayList<>();
     private static long lastMetaRollEpoch = 0L;
 
+    /**
+     * Per-item meta pressure, rebuilt only when the active event set changes (≤ every 30 s)
+     * instead of string-matching every event pattern on every item visit (~5,000 visits/s).
+     * Aligned by index with {@link #metaKeys}; guarded by the class monitor like the tick.
+     */
+    private static String[] metaKeys = new String[0];
+    private static double[] itemMetaShift = new double[0];
+    private static boolean[] itemHasMeta = new boolean[0];
+    private static boolean metaDirty = true;
+
     private static final class ActiveMeta {
         final MetaTemplate template;
         long endEpochSecond;
@@ -231,12 +253,18 @@ final class VMarketSimulator {
     private static volatile long[] itemBasePrices = new long[0];
     private static volatile int[] itemDepths = new int[0];
     private static volatile double[] itemMomentum = new double[0];
+    /** Crowd profile: expected orders per second and mean order size (units) per item. */
+    private static volatile double[] itemOrderRate = new double[0];
+    private static volatile double[] itemMeanLot = new double[0];
+    private static long[] itemLastVisitNanos = new long[0];
+    private static long crowdOrders;
     private static volatile int      keyCount  = 0;
     private static int nextItemIndex;
     private static long lastFarmCycle = Long.MIN_VALUE;
 
-    private static final ThreadLocal<Random> THREAD_RNG =
-            ThreadLocal.withInitial(() -> new Random(System.nanoTime()));
+    /** Non-atomic generator: java.util.Random pays a CAS per draw and ghostTrade makes dozens. */
+    private static final ThreadLocal<RandomGenerator> THREAD_RNG =
+            ThreadLocal.withInitial(() -> new SplittableRandom(System.nanoTime()));
 
     private VMarketSimulator() {}
 
@@ -263,18 +291,23 @@ final class VMarketSimulator {
         itemBasePrices = basePrices;
         itemDepths = depths;
         itemMomentum = new double[keyCount];
+        buildCrowdProfile(depths);
+        itemLastVisitNanos = new long[keyCount];
+        crowdOrders = 0L;
         nextItemIndex = 0;
         lastMetaRollEpoch = 0;
         lastFarmCycle = Long.MIN_VALUE;
-        activeMetas.clear();
+        clearMetas();
+        VMarketHistory.reset();
 
         if (keyCount == 0) {
             LOGGER.warn("[VMarketSim] price catalogue empty — not started");
             return;
         }
+        VMarketHistory.registerCatalogue(itemKeys);
 
         // Seed initial market events and warm up order-book volatility if starting fresh
-        Random initRng = THREAD_RNG.get();
+        RandomGenerator initRng = THREAD_RNG.get();
         long now = Instant.now().getEpochSecond();
         maybeSpawn(initRng, now, 0, 1.0);
         maybeSpawn(initRng, now, 0, 1.0);
@@ -282,10 +315,11 @@ final class VMarketSimulator {
         maybeSpawn(initRng, now, 1, 0.90);
         maybeSpawn(initRng, now, 2, 0.65);
         if (VMarketEngine.getTrackedCount() == 0) {
+            refreshMetaInfluence(itemKeys);
             for (int round = 0; round < 4; round++) {
                 long warmupEpoch = now - (3L - round) * 15L;
                 for (int i = 0; i < keyCount; i++) {
-                    ghostTrade(i, itemKeys[i], initRng, warmupEpoch);
+                    ghostTrade(i, itemKeys[i], initRng, warmupEpoch, 1.0);
                 }
             }
         }
@@ -305,9 +339,18 @@ final class VMarketSimulator {
                 TICK_INTERVAL_MS,
                 TimeUnit.MILLISECONDS
         );
+        // History keeps sampling while the server is empty: decay and waves still move quotes.
+        long alignMs = HISTORY_INTERVAL_MS - Math.floorMod(System.currentTimeMillis(), HISTORY_INTERVAL_MS) + 5L;
+        EXECUTOR.scheduleAtFixedRate(
+                () -> sampleHistory(owner),
+                alignMs,
+                HISTORY_INTERVAL_MS,
+                TimeUnit.MILLISECONDS
+        );
 
-        LOGGER.info("[VMarketSim] running — {} items | {} phantom players | {}ms tick | {} meta archetypes",
-                keyCount, PHANTOM_PLAYER_COUNT, TICK_INTERVAL_MS, META_CATALOG.length);
+        LOGGER.info("[VMarketSim] running — {} items | {} phantom players (~{} orders/s) | {}ms tick | {} meta archetypes",
+                keyCount, PHANTOM_PLAYER_COUNT, Math.round(PHANTOM_PLAYER_COUNT * ORDERS_PER_PLAYER_PER_SECOND),
+                TICK_INTERVAL_MS, META_CATALOG.length);
     }
 
     static synchronized void stop() {
@@ -316,26 +359,95 @@ final class VMarketSimulator {
             EXECUTOR.shutdownNow();
             EXECUTOR = null;
         }
-        activeMetas.clear();
+        clearMetas();
+        metaKeys = new String[0];
+        itemMetaShift = new double[0];
+        itemHasMeta = new boolean[0];
         activeServer = null;
         itemKeys = new String[0];
         itemBasePrices = new long[0];
         itemDepths = new int[0];
         itemMomentum = new double[0];
+        itemOrderRate = new double[0];
+        itemMeanLot = new double[0];
+        itemLastVisitNanos = new long[0];
         keyCount = 0;
+        VMarketHistory.reset();
         LOGGER.info("[VMarketSim] stopped");
     }
 
+    /** Runs a task on the low-priority simulator thread; returns false when the simulator is stopped. */
+    static boolean submit(Runnable task) {
+        ScheduledExecutorService executor = EXECUTOR;
+        if (executor == null || !RUNNING.get()) return false;
+        try {
+            executor.execute(() -> {
+                try {
+                    task.run();
+                } catch (Exception e) {
+                    LOGGER.debug("[VMarketSim] task suppressed: {}", e.getMessage());
+                }
+            });
+            return true;
+        } catch (RejectedExecutionException e) {
+            return false;
+        }
+    }
+
+    private static void sampleHistory(ScheduledExecutorService owner) {
+        try {
+            if (owner != EXECUTOR || !RUNNING.get()) return;
+            VMarketHistory.sample(Instant.now().getEpochSecond());
+        } catch (Exception e) {
+            LOGGER.debug("[VMarketSim] history sample suppressed: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * Splits the global order rate across items by liquidity and derives the mean order size that
+     * makes each item's expected gross volume equal {@link #CROWD_TURNOVER} × depth per second.
+     */
+    private static void buildCrowdProfile(int[] depths) {
+        int n = depths.length;
+        double[] rates = new double[n];
+        double[] lots = new double[n];
+        double weightSum = 0.0;
+        for (int i = 0; i < n; i++) {
+            weightSum += depths[i] > 0 ? Math.pow(depths[i], CROWD_POPULARITY_EXPONENT) : 0.0;
+        }
+        double totalOrdersPerSecond = PHANTOM_PLAYER_COUNT * ORDERS_PER_PLAYER_PER_SECOND;
+        for (int i = 0; i < n; i++) {
+            if (depths[i] <= 0 || weightSum <= 0.0) continue;
+            double share = Math.pow(depths[i], CROWD_POPULARITY_EXPONENT) / weightSum;
+            rates[i] = totalOrdersPerSecond * share;
+            lots[i] = Math.max(1.0, CROWD_TURNOVER * depths[i] / rates[i]);
+        }
+        itemOrderRate = rates;
+        itemMeanLot = lots;
+    }
+
+    static synchronized long totalCrowdOrders() {
+        return crowdOrders;
+    }
+
     /** Deterministic burst runner for regression/volatility tests. */
-    static synchronized void simulateBurstForTest(String[] keys, int rounds, long startEpoch, Random rng) {
+    static synchronized void simulateBurstForTest(String[] keys, int rounds, long startEpoch, RandomGenerator rng) {
         simulateBurstForTest(keys, rounds, startEpoch, 1L, rng, null);
     }
 
     static synchronized void simulateBurstForTest(String[] keys, int rounds, long startEpoch, long epochStep,
-                                                  Random rng, java.util.function.LongConsumer onRound) {
+                                                  RandomGenerator rng, java.util.function.LongConsumer onRound) {
         if (keys == null || keys.length == 0 || rounds <= 0) return;
-        activeMetas.clear();
+        clearMetas();
         itemMomentum = new double[keys.length];
+        double[] savedRates = itemOrderRate;
+        double[] savedLots = itemMeanLot;
+        int[] basketDepths = new int[keys.length];
+        for (int i = 0; i < keys.length; i++) {
+            long base = VCoinsPricing.getBasePrice(keys[i]);
+            basketDepths[i] = base > 0L ? VMarketEngine.calculateMarketDepth(base) : 0;
+        }
+        buildCrowdProfile(basketDepths);
         maybeSpawn(rng, startEpoch, 0, 1.0);
         maybeSpawn(rng, startEpoch, 0, 1.0);
         maybeSpawn(rng, startEpoch, 1, 0.95);
@@ -346,16 +458,19 @@ final class VMarketSimulator {
                 if (round > 0 && round % 20 == 0) {
                     tickMetas(rng, epoch);
                 }
+                refreshMetaInfluence(keys);
                 for (int i = 0; i < keys.length; i++) {
-                    ghostTrade(i, keys[i], rng, epoch);
+                    ghostTrade(i, keys[i], rng, epoch, Math.max(0.05, epochStep));
                 }
                 if (onRound != null) {
                     onRound.accept(epoch);
                 }
             }
         } finally {
-            activeMetas.clear();
+            clearMetas();
             itemMomentum = new double[0];
+            itemOrderRate = savedRates;
+            itemMeanLot = savedLots;
         }
     }
 
@@ -366,7 +481,7 @@ final class VMarketSimulator {
             if (owner != EXECUTOR || !RUNNING.get() || keyCount == 0 || Thread.currentThread().isInterrupted()) return;
             MinecraftServer server = activeServer;
             if (server != null && server.getPlayerList().getPlayerCount() == 0) return;
-            Random rng = THREAD_RNG.get();
+            RandomGenerator rng = THREAD_RNG.get();
             long   now = Instant.now().getEpochSecond();
             long farmCycle = Math.floorDiv(now, FarmMetaCycle.CYCLE_SECONDS);
             if (lastFarmCycle != farmCycle) {
@@ -379,10 +494,22 @@ final class VMarketSimulator {
                 lastMetaRollEpoch = now;
                 tickMetas(rng, now);
             }
+            refreshMetaInfluence(itemKeys);
 
             int n = Math.min(ITEMS_PER_TICK, keyCount);
+            long nanos = System.nanoTime();
+            double expectedGap = TICK_INTERVAL_MS / 1000.0 * keyCount / (double) n;
+            long[] lastVisit = itemLastVisitNanos;
             for (int i = 0; i < n; i++) {
-                ghostTrade(nextItemIndex, itemKeys[nextItemIndex], rng, now);
+                int index = nextItemIndex;
+                // Real time since this item's last visit; capped so a pause never replays as one huge burst.
+                double dt = expectedGap;
+                if (index < lastVisit.length) {
+                    long previous = lastVisit[index];
+                    if (previous != 0L) dt = Math.clamp((nanos - previous) / 1.0e9, 0.02, 1.0);
+                    lastVisit[index] = nanos;
+                }
+                ghostTrade(index, itemKeys[index], rng, now, dt);
                 nextItemIndex = (nextItemIndex + 1) % keyCount;
             }
         } catch (Exception e) {
@@ -390,9 +517,9 @@ final class VMarketSimulator {
         }
     }
 
-    // ── Ghost trade (10k+ bulk-trader order flow) ─────────────────────────────
+    // ── Ghost trade (100k+ crowd order flow) ──────────────────────────────────
 
-    private static void ghostTrade(int index, String key, Random rng, long epochSecond) {
+    private static void ghostTrade(int index, String key, RandomGenerator rng, long epochSecond, double dtSeconds) {
         long base;
         int depth;
         if (index >= 0 && index < itemBasePrices.length && itemBasePrices[index] > 0L) {
@@ -412,18 +539,25 @@ final class VMarketSimulator {
         buyBias += momentum * 0.32;
 
         // Layer 3: Active meta events — accumulate amplified shifts
-        boolean hasActiveMeta = false;
-        double metaShift = 0.0;
-        for (ActiveMeta meta : activeMetas) {
-            if (meta.affects(key)) {
-                metaShift += meta.template.biasShift();
-                hasActiveMeta = true;
+        boolean hasActiveMeta;
+        double metaShift;
+        if (index >= 0 && index < itemMetaShift.length && metaKeys[index] == key) {
+            metaShift = itemMetaShift[index];
+            hasActiveMeta = itemHasMeta[index];
+        } else {
+            metaShift = 0.0;
+            hasActiveMeta = false;
+            for (ActiveMeta meta : activeMetas) {
+                if (meta.affects(key)) {
+                    metaShift += meta.template.biasShift();
+                    hasActiveMeta = true;
+                }
             }
         }
         buyBias += metaShift * 1.25;
 
         // Layer 4: Extreme reversal — overbought blow-off dumps & oversold dip-buyer snaps
-        double volMod = VMarketEngine.getVolumeModifier(key, base, epochSecond);
+        double volMod = VMarketEngine.getServerVolumeModifier(key, depth, epochSecond);
         int reversalDelta = 0;
         if (volMod > OVERBOUGHT_VOL_MOD) {
             buyBias = Math.min(buyBias, BUY_CAP_OVERBOUGHT);
@@ -445,10 +579,24 @@ final class VMarketSimulator {
 
         buyBias = Math.max(0.04, Math.min(0.96, buyBias));
 
-        // Directional net bulk order flow (stacks / shulkers / double chests)
-        int baseFlow = Math.max(24, Math.min(DOUBLE_CHEST_UNITS * 2, depth / 6));
-        double imbalance = (buyBias - 0.5) * 2.0 + rng.nextGaussian() * 0.42;
-        int netDelta = (int) Math.round(baseFlow * imbalance * (0.65 + 0.75 * rng.nextDouble())) + reversalDelta;
+        // Crowd order flow: Poisson order arrivals from 120k players, binomial buy/sell split,
+        // exponential lot sizes. Sampled in aggregate so 120k players cost the same as 1.
+        double orderRate;
+        double meanLot;
+        double[] rates = itemOrderRate;
+        double[] lots = itemMeanLot;
+        if (index >= 0 && index < rates.length && rates[index] > 0.0) {
+            orderRate = rates[index];
+            meanLot = lots[index];
+        } else {
+            orderRate = PHANTOM_PLAYER_COUNT * ORDERS_PER_PLAYER_PER_SECOND / Math.max(1, keyCount);
+            meanLot = Math.max(1.0, CROWD_TURNOVER * depth / orderRate);
+        }
+        int orders = samplePoisson(rng, orderRate * dtSeconds);
+        int buyOrders = sampleBinomial(rng, orders, buyBias);
+        crowdOrders += orders;
+        int netDelta = (int) Math.round(sampleLotUnits(rng, buyOrders, meanLot)
+                - sampleLotUnits(rng, orders - buyOrders, meanLot)) + reversalDelta;
 
         // Whale / Guild / Super-Farm shulker sweeps
         double whaleChance = hasActiveMeta ? 0.36 : 0.20;
@@ -484,6 +632,47 @@ final class VMarketSimulator {
         }
     }
 
+    // ── Crowd sampling helpers (O(1) regardless of player count) ──────────────
+
+    /** Knuth for small means, normal approximation above 30 (error well below the noise floor). */
+    static int samplePoisson(RandomGenerator rng, double mean) {
+        if (!(mean > 0.0)) return 0;
+        if (mean < 30.0) {
+            double limit = Math.exp(-mean);
+            double product = rng.nextDouble();
+            int count = 0;
+            while (product > limit) {
+                count++;
+                product *= rng.nextDouble();
+            }
+            return count;
+        }
+        return (int) Math.max(0L, Math.round(mean + Math.sqrt(mean) * rng.nextGaussian()));
+    }
+
+    static int sampleBinomial(RandomGenerator rng, int trials, double p) {
+        if (trials <= 0) return 0;
+        if (trials < 30) {
+            int hits = 0;
+            for (int i = 0; i < trials; i++) if (rng.nextDouble() < p) hits++;
+            return hits;
+        }
+        double mean = trials * p;
+        double sd = Math.sqrt(trials * p * (1.0 - p));
+        return (int) Math.clamp(Math.round(mean + sd * rng.nextGaussian()), 0L, trials);
+    }
+
+    /** Total units of {@code orders} exponential lots (Gamma(orders, meanLot)). */
+    static double sampleLotUnits(RandomGenerator rng, int orders, double meanLot) {
+        if (orders <= 0) return 0.0;
+        if (orders < 12) {
+            double sum = 0.0;
+            for (int i = 0; i < orders; i++) sum += rng.nextExponential(); // ziggurat, no log()
+            return sum * meanLot;
+        }
+        return Math.max(0.0, meanLot * (orders + Math.sqrt(orders) * rng.nextGaussian()));
+    }
+
     // ── Sentiment wave (base layer) ───────────────────────────────────────────
 
     /**
@@ -505,10 +694,44 @@ final class VMarketSimulator {
 
     // ── Meta event engine ─────────────────────────────────────────────────────
 
+    private static void clearMetas() {
+        activeMetas.clear();
+        metaDirty = true;
+    }
+
+    /**
+     * Recomputes each item's summed meta bias for {@code keys} when the active event set or the
+     * key set changed. Summation order matches {@link #activeMetas}, so results are identical to
+     * matching on every visit. Cost: O(items × patterns) at most once per meta roll.
+     */
+    private static void refreshMetaInfluence(String[] keys) {
+        if (!metaDirty && keys == metaKeys) return;
+        int n = keys.length;
+        double[] shifts = itemMetaShift.length == n ? itemMetaShift : new double[n];
+        boolean[] flags = itemHasMeta.length == n ? itemHasMeta : new boolean[n];
+        for (int i = 0; i < n; i++) {
+            String key = keys[i];
+            double shift = 0.0;
+            boolean any = false;
+            for (ActiveMeta meta : activeMetas) {
+                if (meta.affects(key)) {
+                    shift += meta.template.biasShift();
+                    any = true;
+                }
+            }
+            shifts[i] = shift;
+            flags[i] = any;
+        }
+        itemMetaShift = shifts;
+        itemHasMeta = flags;
+        metaKeys = keys;
+        metaDirty = false;
+    }
+
     /** Called every 30 seconds; expires old events and probabilistically spawns new ones. */
-    private static void tickMetas(Random rng, long now) {
+    private static void tickMetas(RandomGenerator rng, long now) {
         // 1. Expire finished events
-        activeMetas.removeIf(m -> {
+        boolean expired = activeMetas.removeIf(m -> {
             if (m.endEpochSecond <= now) {
                 LOGGER.info("[VMarketSim] [META END]   {} ({})",
                         m.template.name(),
@@ -517,6 +740,7 @@ final class VMarketSimulator {
             }
             return false;
         });
+        if (expired) metaDirty = true;
 
         // 2. Try to spawn new events if below cap
         if (activeMetas.size() < META_MAX_ACTIVE) {
@@ -530,7 +754,7 @@ final class VMarketSimulator {
      * Rolls whether to spawn a new meta event of the given tier.
      * Prevents duplicate events (same template name already active).
      */
-    private static void maybeSpawn(Random rng, long now, int tier, double prob) {
+    private static void maybeSpawn(RandomGenerator rng, long now, int tier, double prob) {
         if (activeMetas.size() >= META_MAX_ACTIVE) return;
         if (rng.nextDouble() >= prob) return;
 
@@ -551,6 +775,7 @@ final class VMarketSimulator {
         int durationSec = (chosen.minDurMin() + rng.nextInt(durRange)) * 60;
 
         activeMetas.add(new ActiveMeta(chosen, now + durationSec));
+        metaDirty = true;
 
         String direction = chosen.biasShift() > 0 ? "SURGE ↑" : "CRASH ↓";
         String tierLabel = switch (tier) { case 0 -> "COMMON"; case 1 -> "UNCOMMON"; default -> "EPIC"; };
