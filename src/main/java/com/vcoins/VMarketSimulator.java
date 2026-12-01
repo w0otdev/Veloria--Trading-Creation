@@ -54,7 +54,10 @@ final class VMarketSimulator {
     private static final int    SHULKER_UNITS         = 1_728; // 27 stacks
     private static final double SENTIMENT_MACRO_AMP   = 0.24;
     private static final double SENTIMENT_PULSE_AMP   = 0.16;
+    private static final double ABUNDANT_OVERBOUGHT_VOL_MOD = 0.40;
     private static final double OVERBOUGHT_VOL_MOD    = 1.85;
+    private static final double SCARCE_OVERBOUGHT_VOL_MOD = 16.0;
+    private static final double SCARCE_META_OVERBOUGHT_VOL_MOD = 42.0;
     private static final double BUY_CAP_OVERBOUGHT    = 0.22;
     private static final double OVERSOLD_VOL_MOD      = -0.62;
     private static final double BUY_FLOOR_OVERSOLD    = 0.78;
@@ -209,6 +212,12 @@ final class VMarketSimulator {
             new String[]{"_ingot","_block","_planks","cobblestone","stone","sand","wheat","potato","gunpowder","bone"}, -0.48, 8, 16, 2),
         new MetaTemplate("Guild War Bulk Buyout",
             new String[]{"totem","golden_apple","ender_pearl","obsidian","crystal","arrow","potion","wind_charge","tnt","netherite"}, +0.52, 10, 22, 2),
+        new MetaTemplate("Relic Scarcity Squeeze",
+            new String[]{"elytra","heavy_core","heart_of_the_sea","dragon_egg","dragon_head","enchanted_golden_apple"}, +0.62, 25, 55, 2),
+        new MetaTemplate("Ancient Artifact Drought",
+            new String[]{"ancient_debris","echo_shard","ominous_trial_key","trial_key","pottery_sherd","sniffer_egg"}, +0.58, 25, 50, 2),
+        new MetaTemplate("Boss Trophy Shortage",
+            new String[]{"wither_skeleton_skull","breeze_rod","trident","shulker_shell","nautilus_shell","totem_of_undying"}, +0.56, 20, 45, 2),
     };
 
     // ── Active event tracking (simulator thread only — no concurrent access) ─
@@ -252,6 +261,7 @@ final class VMarketSimulator {
     private static volatile String[] itemKeys = new String[0];
     private static volatile long[] itemBasePrices = new long[0];
     private static volatile int[] itemDepths = new int[0];
+    private static volatile VCoinsPricing.MarketTier[] itemTiers = new VCoinsPricing.MarketTier[0];
     private static volatile double[] itemMomentum = new double[0];
     /** Crowd profile: expected orders per second and mean order size (units) per item. */
     private static volatile double[] itemOrderRate = new double[0];
@@ -283,13 +293,16 @@ final class VMarketSimulator {
         keyCount = itemKeys.length;
         long[] basePrices = new long[keyCount];
         int[] depths = new int[keyCount];
+        VCoinsPricing.MarketTier[] tiers = new VCoinsPricing.MarketTier[keyCount];
         for (int i = 0; i < keyCount; i++) {
             long base = VCoinsPricing.getBasePrice(itemKeys[i]);
             basePrices[i] = base;
             depths[i] = base > 0L ? VMarketEngine.calculateMarketDepth(base) : 0;
+            tiers[i] = VCoinsPricing.getMarketTier(itemKeys[i]);
         }
         itemBasePrices = basePrices;
         itemDepths = depths;
+        itemTiers = tiers;
         itemMomentum = new double[keyCount];
         buildCrowdProfile(depths);
         itemLastVisitNanos = new long[keyCount];
@@ -367,6 +380,7 @@ final class VMarketSimulator {
         itemKeys = new String[0];
         itemBasePrices = new long[0];
         itemDepths = new int[0];
+        itemTiers = new VCoinsPricing.MarketTier[0];
         itemMomentum = new double[0];
         itemOrderRate = new double[0];
         itemMeanLot = new double[0];
@@ -522,13 +536,16 @@ final class VMarketSimulator {
     private static void ghostTrade(int index, String key, RandomGenerator rng, long epochSecond, double dtSeconds) {
         long base;
         int depth;
-        if (index >= 0 && index < itemBasePrices.length && itemBasePrices[index] > 0L) {
+        VCoinsPricing.MarketTier tier;
+        if (index >= 0 && index < itemBasePrices.length && itemBasePrices[index] > 0L && itemKeys[index].equals(key)) {
             base = itemBasePrices[index];
             depth = itemDepths[index];
+            tier = itemTiers[index];
         } else {
             base = VCoinsPricing.getBasePrice(key);
             if (base <= 0L) return;
             depth = VMarketEngine.calculateMarketDepth(base);
+            tier = VCoinsPricing.getMarketTier(key);
         }
 
         // Layer 1: Fast multi-harmonic sentiment wave (macro swing + micro bulk pulse)
@@ -557,9 +574,15 @@ final class VMarketSimulator {
         buyBias += metaShift * 1.25;
 
         // Layer 4: Extreme reversal — overbought blow-off dumps & oversold dip-buyer snaps
-        double volMod = VMarketEngine.getServerVolumeModifier(key, depth, epochSecond);
+        double volMod = VMarketEngine.getServerVolumeModifier(key, depth, tier, epochSecond);
+        double overboughtLimit = switch (tier) {
+            case ABUNDANT_NATURAL -> ABUNDANT_OVERBOUGHT_VOL_MOD;
+            case STANDARD -> OVERBOUGHT_VOL_MOD;
+            case UNCRAFTABLE_SCARCE -> hasActiveMeta && metaShift > 0.0
+                    ? SCARCE_META_OVERBOUGHT_VOL_MOD : SCARCE_OVERBOUGHT_VOL_MOD;
+        };
         int reversalDelta = 0;
-        if (volMod > OVERBOUGHT_VOL_MOD) {
+        if (volMod > overboughtLimit) {
             buyBias = Math.min(buyBias, BUY_CAP_OVERBOUGHT);
             if (rng.nextDouble() < 0.18) {
                 momentum = -0.85;

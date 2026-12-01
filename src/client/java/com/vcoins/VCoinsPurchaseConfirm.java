@@ -36,6 +36,7 @@ public class VCoinsPurchaseConfirm {
     private static boolean confirmationEnabled = true;
     private static boolean configLoaded = false;
     private static boolean reducedMotion = false;
+    private static boolean fortunaSkipFx = false;
 
     private int pendingSlot = -1;
     private boolean pendingBuyStack = false;
@@ -61,6 +62,15 @@ public class VCoinsPurchaseConfirm {
         reducedMotion = !reducedMotion;
         saveConfig();
         return reducedMotion;
+    }
+
+    public static boolean isFortunaSkipFx() { ensureLoaded(); return fortunaSkipFx; }
+
+    public static boolean toggleFortunaSkipFx() {
+        ensureLoaded();
+        fortunaSkipFx = !fortunaSkipFx;
+        saveConfig();
+        return fortunaSkipFx;
     }
 
     public static boolean isConfirmationEnabled() {
@@ -101,6 +111,7 @@ public class VCoinsPurchaseConfirm {
                 try (FileReader reader = new FileReader(CONFIG_FILE)) {
                     JsonObject obj = GSON.fromJson(reader, JsonObject.class);
                     if (obj != null && obj.has("reducedMotion")) reducedMotion = obj.get("reducedMotion").getAsBoolean();
+                    if (obj != null && obj.has("fortunaSkipFx")) fortunaSkipFx = obj.get("fortunaSkipFx").getAsBoolean();
                     if (obj != null && obj.has("confirm100k")) {
                         confirmationEnabled = obj.get("confirm100k").getAsBoolean();
                     }
@@ -120,6 +131,7 @@ public class VCoinsPurchaseConfirm {
             JsonObject obj = new JsonObject();
             obj.addProperty("confirm100k", confirmationEnabled);
             obj.addProperty("reducedMotion", reducedMotion);
+            obj.addProperty("fortunaSkipFx", fortunaSkipFx);
             try (FileWriter writer = new FileWriter(CONFIG_FILE)) {
                 GSON.toJson(obj, writer);
             }

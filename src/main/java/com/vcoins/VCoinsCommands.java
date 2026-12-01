@@ -90,6 +90,10 @@ public final class VCoinsCommands {
         dispatcher.register(Commands.literal("shop")
                 .executes(context -> {
                     ServerPlayer player = context.getSource().getPlayerOrException();
+                    if (isRestrictedGamemode(player)) {
+                        reject(player, "vcoins.message.cannot_trade");
+                        return 0;
+                    }
                     player.openMenu(new SimpleMenuProvider(
                             (syncId, inventory, playerEntity) -> new VTradeScreenHandler(syncId, inventory),
                             Component.translatable("vcoins.title")
@@ -108,6 +112,10 @@ public final class VCoinsCommands {
         dispatcher.register(Commands.literal("duplicate")
                 .executes(context -> {
                     ServerPlayer player = context.getSource().getPlayerOrException();
+                    if (isRestrictedGamemode(player)) {
+                        reject(player, "vcoins.message.cannot_trade");
+                        return 0;
+                    }
                     player.openMenu(new SimpleMenuProvider(
                             (syncId, inventory, playerEntity) -> new VDuplicateScreenHandler(syncId, inventory),
                             Component.translatable("vcoins.duplicate.title")
@@ -119,6 +127,10 @@ public final class VCoinsCommands {
         dispatcher.register(Commands.literal("blackmarket")
                 .executes(context -> {
                     ServerPlayer player = context.getSource().getPlayerOrException();
+                    if (isRestrictedGamemode(player)) {
+                        reject(player, "vcoins.message.cannot_trade");
+                        return 0;
+                    }
                     player.openMenu(new SimpleMenuProvider(
                             (syncId, inventory, playerEntity) -> new VBlackMarketScreenHandler(syncId, inventory),
                             Component.translatable("vcoins.black_market.title")
@@ -215,7 +227,15 @@ public final class VCoinsCommands {
                                 }))));
     }
 
+    private static boolean isRestrictedGamemode(ServerPlayer player) {
+        return player == null || !player.isAlive() || player.isRemoved() || player.isCreative() || player.isSpectator();
+    }
+
     private static int sellHand(ServerPlayer player) {
+        if (isRestrictedGamemode(player)) {
+            reject(player, "vcoins.message.cannot_trade");
+            return 0;
+        }
         ItemStack stack = player.getMainHandItem();
         if (stack.isEmpty() || stack.getCount() <= 0) {
             reject(player, "vcoins.command.empty_hand");
@@ -249,6 +269,10 @@ public final class VCoinsCommands {
     }
 
     private static int sellInventory(ServerPlayer player) {
+        if (isRestrictedGamemode(player)) {
+            reject(player, "vcoins.message.cannot_trade");
+            return 0;
+        }
         long totalEarned = 0L;
 
         // Only sell the 36 main inventory and hotbar slots. Equipped items and

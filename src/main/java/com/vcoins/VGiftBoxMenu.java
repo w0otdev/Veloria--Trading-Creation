@@ -29,9 +29,8 @@ public final class VGiftBoxMenu extends AbstractContainerMenu {
         if (action < 5) {
             if (!VGiftBox.purchase(server, tier))
                 server.sendSystemMessage(net.minecraft.network.chat.Component.translatable("vcoins.gift.buy_failed"));
-        } else if (VGiftBox.open(server, tier) == 1) {
-            server.closeContainer();
-            return true;
+        } else {
+            VGiftBox.open(server, tier);
         }
         refresh(); broadcastChanges(); return true;
     }

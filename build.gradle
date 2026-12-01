@@ -63,27 +63,40 @@ def runtimeTextureSizes = [
     'assets/vcoins/textures/gui/aura_beam_legend_up.png': [256, 256],
     'assets/vcoins/textures/gui/cinematic_flare_legend.png': [256, 256],
     'assets/vcoins/textures/gui/cinematic_flare_mythic.png': [256, 256],
-    'assets/vcoins/textures/gui/cinematic_vignette.png': [128, 128]
+    'assets/vcoins/textures/gui/cinematic_vignette.png': [128, 128],
+    'assets/vcoins/textures/gui/gift_seal_white.png': [256, 256],
+    'assets/vcoins/textures/gui/gift_burst_rays.png': [256, 256],
+    'assets/vcoins/textures/gui/gift_shockwave.png': [128, 128],
+    'assets/vcoins/textures/gui/gift_chest_0.png': [256, 256],
+    'assets/vcoins/textures/gui/gift_chest_1.png': [256, 256],
+    'assets/vcoins/textures/gui/gift_chest_2.png': [256, 256],
+    'assets/vcoins/textures/gui/gift_chest_3.png': [256, 256],
+    'assets/vcoins/textures/gui/gift_chest_4.png': [256, 256],
+    'assets/vcoins/textures/gui/gift_0_base.png': [256, 256],
+    'assets/vcoins/textures/gui/gift_1_base.png': [256, 256],
+    'assets/vcoins/textures/gui/gift_2_base.png': [256, 256],
+    'assets/vcoins/textures/gui/gift_3_base.png': [256, 256],
+    'assets/vcoins/textures/gui/gift_4_body_aligned.png': [256, 256],
+    'assets/vcoins/textures/gui/gift_0_lid.png': [256, 256],
+    'assets/vcoins/textures/gui/gift_1_lid.png': [256, 256],
+    'assets/vcoins/textures/gui/gift_2_lid.png': [256, 256],
+    'assets/vcoins/textures/gui/gift_3_lid.png': [256, 256],
+    'assets/vcoins/textures/gui/gift_4_lid_aligned.png': [256, 256],
+    'assets/vcoins/textures/gui/gift_cavity_0.png': [256, 64],
+    'assets/vcoins/textures/gui/gift_cavity_1.png': [256, 64],
+    'assets/vcoins/textures/gui/gift_cavity_2.png': [256, 64],
+    'assets/vcoins/textures/gui/gift_cavity_3.png': [256, 64],
+    'assets/vcoins/textures/gui/gift_cavity_4.png': [256, 64]
 ]
 
 processResources {
     inputs.property 'runtimeTextureSizes', runtimeTextureSizes
-    // Promotional artwork, retired menus, and unused legacy VFX/gift PNGs are retained in source control.
+    // Promotional artwork, retired menus, and unaligned source PNGs are retained in source control.
     exclude 'assets/vcoins/banner.png',
             'assets/vcoins/textures/gui/black_market_menu.png',
             'assets/vcoins/textures/entity/veloria_merchant.png',
             'assets/vcoins/textures/gui/gift_magic_seal.png',
-            'assets/vcoins/textures/gui/gift_burst_rays.png',
-            'assets/vcoins/textures/gui/gift_shockwave.png',
-            'assets/vcoins/textures/gui/gift_0_base.png',
-            'assets/vcoins/textures/gui/gift_1_base.png',
-            'assets/vcoins/textures/gui/gift_2_base.png',
-            'assets/vcoins/textures/gui/gift_3_base.png',
             'assets/vcoins/textures/gui/gift_4_base.png',
-            'assets/vcoins/textures/gui/gift_0_lid.png',
-            'assets/vcoins/textures/gui/gift_1_lid.png',
-            'assets/vcoins/textures/gui/gift_2_lid.png',
-            'assets/vcoins/textures/gui/gift_3_lid.png',
             'assets/vcoins/textures/gui/gift_4_lid.png',
             'assets/vcoins/textures/gui/cinematic_sunburst.png',
             'assets/vcoins/textures/gui/aura_beam_mythic.png',
@@ -252,9 +265,34 @@ tasks.register('priceHistoryTest', JavaExec) {
 }
 tasks.named('check') { dependsOn 'priceHistoryTest' }
 
+// Every vanilla recipe / free conversion must not multiply resale value (anti coin-farm).
+tasks.register('craftingArbitrageTest', JavaExec) {
+    dependsOn marketTestClasses
+    classpath = sourceSets.marketTest.runtimeClasspath
+    mainClass = 'com.vcoins.CraftingArbitrageTest'
+}
+tasks.named('check') { dependsOn 'craftingArbitrageTest' }
+
+// Prints every exploitable conversion instead of failing on the first batch.
+tasks.register('craftingArbitrageReport', JavaExec) {
+    dependsOn marketTestClasses
+    classpath = sourceSets.marketTest.runtimeClasspath
+    mainClass = 'com.vcoins.CraftingArbitrageTest'
+    args 'report'
+}
+
+// Re-derives src/main/resources/vcoins/price_caps.json after editing VCoinsPricing.
+tasks.register('generatePriceCaps', JavaExec) {
+    dependsOn marketTestClasses
+    classpath = sourceSets.marketTest.runtimeClasspath
+    mainClass = 'com.vcoins.CraftingArbitrageTest'
+    args 'generate', file('src/main/resources/vcoins/price_caps.json').absolutePath
+}
+
 // Manual throughput benchmark for the market simulator (not part of check).
 tasks.register('marketSimBenchmark', JavaExec) {
     dependsOn marketTestClasses
     classpath = sourceSets.marketTest.runtimeClasspath
     mainClass = 'com.vcoins.MarketSimBenchmark'
 }
+

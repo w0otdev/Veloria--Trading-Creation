@@ -24,15 +24,15 @@ record PriceChartTooltip(PriceHistoryClient.Entry entry, long referencePrice, lo
     static final int FOOTER_HEIGHT = 11;
     static final int BOTTOM_PADDING = 2;
 
-    private static final int COLOR_UP = 0xFF55E07A;
-    private static final int COLOR_DOWN = 0xFFFF5E5E;
-    private static final int COLOR_FLAT = 0xFFC8C8C8;
-    private static final int COLOR_TITLE = 0xFFC8A96E;
-    private static final int COLOR_MUTED = 0xFF8A8A8A;
-    private static final int COLOR_HINT = 0xFF5E5E5E;
-    private static final int COLOR_PANEL = 0x66000000;
-    private static final int COLOR_GRID = 0x16FFFFFF;
-    private static final int COLOR_REFERENCE = 0x55D4AF37;
+    static final int COLOR_UP = 0xFF55E07A;
+    static final int COLOR_DOWN = 0xFFFF5E5E;
+    static final int COLOR_FLAT = 0xFFC8C8C8;
+    static final int COLOR_TITLE = 0xFFC8A96E;
+    static final int COLOR_MUTED = 0xFF8A8A8A;
+    static final int COLOR_HINT = 0xFF5E5E5E;
+    static final int COLOR_PANEL = 0x66000000;
+    static final int COLOR_GRID = 0x16FFFFFF;
+    static final int COLOR_REFERENCE = 0x55D4AF37;
 
     /** Data-dependent chart model, cached on the history entry. */
     static final class Geometry {
@@ -49,18 +49,22 @@ record PriceChartTooltip(PriceHistoryClient.Entry entry, long referencePrice, lo
         final String title;
         final String change;
         final String range;
-        // Width-dependent column cache.
+        // Width- and height-dependent column cache.
         int columnsWidth = -1;
+        int columnsHeight = -1;
         int[] lineTop;
         int[] lineBottom;
         int[] areaTop;
         int[] bandTop;
         int[] bandBottom;
         int referenceY = -1;
+        final double dataMin;
+        final double dataMax;
+        final double percentChange;
 
         private Geometry(int version, boolean longRange, long referencePrice, long currentPrice, double[] values,
-                         double[] lows, double[] highs, double plotMin, double plotMax, int lineColor,
-                         String title, String change, String range) {
+                         double[] lows, double[] highs, double dataMin, double dataMax, double plotMin, double plotMax,
+                         double percentChange, int lineColor, String title, String change, String range) {
             this.version = version;
             this.longRange = longRange;
             this.referencePrice = referencePrice;
@@ -68,8 +72,11 @@ record PriceChartTooltip(PriceHistoryClient.Entry entry, long referencePrice, lo
             this.values = values;
             this.lows = lows;
             this.highs = highs;
+            this.dataMin = dataMin;
+            this.dataMax = dataMax;
             this.plotMin = plotMin;
             this.plotMax = plotMax;
+            this.percentChange = percentChange;
             this.lineColor = lineColor;
             this.title = title;
             this.change = change;
@@ -130,12 +137,13 @@ record PriceChartTooltip(PriceHistoryClient.Entry entry, long referencePrice, lo
             String range = n >= 2 ? Component.translatable("vcoins.chart.range",
                     compact(Math.round(dataMin)), compact(Math.round(dataMax))).getString() : "";
             return new Geometry(entry.version, longRange, reference, current, values, lows, highs,
-                    Math.max(0.0, dataMin - pad), dataMax + pad, color, title, change, range);
+                    dataMin, dataMax, Math.max(0.0, dataMin - pad), dataMax + pad, pct, color, title, change, range);
         }
 
         void layout(int width, int height) {
-            if (columnsWidth == width) return;
+            if (columnsWidth == width && columnsHeight == height) return;
             columnsWidth = width;
+            columnsHeight = height;
             lineTop = new int[width];
             lineBottom = new int[width];
             areaTop = new int[width];
@@ -257,9 +265,9 @@ record PriceChartTooltip(PriceHistoryClient.Entry entry, long referencePrice, lo
             int rgb = geo.lineColor & 0x00FFFFFF;
             if (geo.longRange) {
                 // Candle high/low band, run-length merged to keep quad count low.
-                fillRuns(g, x, chartY, geo.bandTop, geo.bandBottom, 0x30000000 | rgb);
+                fillRuns(g, x, chartY, CHART_HEIGHT, geo.bandTop, geo.bandBottom, 0x30000000 | rgb);
             }
-            fillRuns(g, x, chartY, geo.areaTop, null, 0x26000000 | rgb);
+            fillRuns(g, x, chartY, CHART_HEIGHT, geo.areaTop, null, 0x26000000 | rgb);
             for (int c = 0; c < width; c++) {
                 g.fill(x + c, chartY + geo.lineTop[c], x + c + 1, chartY + geo.lineBottom[c] + 1, geo.lineColor);
             }
@@ -271,15 +279,15 @@ record PriceChartTooltip(PriceHistoryClient.Entry entry, long referencePrice, lo
         }
 
         /** Draws vertical spans from top[c] to bottom[c] (or the chart floor), merging equal neighbours. */
-        private static void fillRuns(GuiGraphicsExtractor g, int x, int chartY, int[] top, int[] bottomOrNull, int color) {
+        static void fillRuns(GuiGraphicsExtractor g, int x, int chartY, int chartHeight, int[] top, int[] bottomOrNull, int color) {
             int width = top.length;
             int start = 0;
             while (start < width) {
                 int t = top[start];
-                int b = bottomOrNull != null ? bottomOrNull[start] + 1 : CHART_HEIGHT;
+                int b = bottomOrNull != null ? bottomOrNull[start] + 1 : chartHeight;
                 int end = start + 1;
                 while (end < width && top[end] == t
-                        && (bottomOrNull != null ? bottomOrNull[end] + 1 : CHART_HEIGHT) == b) {
+                        && (bottomOrNull != null ? bottomOrNull[end] + 1 : chartHeight) == b) {
                     end++;
                 }
                 if (b > t) g.fill(x + start, chartY + t, x + end, chartY + b, color);
@@ -298,6 +306,7 @@ record PriceChartTooltip(PriceHistoryClient.Entry entry, long referencePrice, lo
         if (value < 10_000L) return String.format(Locale.ROOT, "%,d", value);
         if (value < 1_000_000L) return String.format(Locale.ROOT, "%.1fk", value / 1_000.0);
         if (value < 1_000_000_000L) return String.format(Locale.ROOT, "%.2fM", value / 1_000_000.0);
-        return String.format(Locale.ROOT, "%.2fB", value / 1_000_000_000.0);
+        if (value < 1_000_000_000_000L) return String.format(Locale.ROOT, "%.2fB", value / 1_000_000_000.0);
+        return String.format(Locale.ROOT, "%.2fT", value / 1_000_000_000_000.0);
     }
 }

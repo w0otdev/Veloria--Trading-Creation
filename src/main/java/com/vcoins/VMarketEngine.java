@@ -39,8 +39,14 @@ public class VMarketEngine {
     private static Future<?> pendingSave;
 
     public static final double MIN_MULTIPLIER = FarmMetaCycle.MIN_MULTIPLIER;
-    public static final double MAX_MULTIPLIER = FarmMetaCycle.MAX_MULTIPLIER;
+    public static final double ABUNDANT_MAX_MULTIPLIER = FarmMetaCycle.ABUNDANT_MAX_MULTIPLIER;
+    public static final double STANDARD_MAX_MULTIPLIER = FarmMetaCycle.STANDARD_MAX_MULTIPLIER;
+    public static final double MAX_MULTIPLIER = FarmMetaCycle.SCARCE_MAX_MULTIPLIER;
     public static final double HALF_LIFE_SECONDS = 1800.0; // 30 minutes mean-reversion half-life
+
+    public static double maxMultiplierFor(String key) {
+        return FarmMetaCycle.maxMultiplierFor(VCoinsPricing.getMarketTier(key));
+    }
     private static final double DECAY_PER_SECOND = Math.log(2.0) / HALF_LIFE_SECONDS;
 
     private static final long KEY_ONLY_REF = -1L;
@@ -190,7 +196,8 @@ public class VMarketEngine {
 
     /** Continuous multi-day waves; no random jump at midnight. */
     public static double getDailyMultiplier(String itemId, long epochSecond) {
-        return MarketCycle.multiplier(itemId, VCoinsPricing.isRareMarketItem(itemId), epochSecond);
+        return MarketCycle.multiplier(itemId, VCoinsPricing.isRareMarketItem(itemId),
+                VCoinsPricing.getMarketTier(itemId), epochSecond);
     }
 
     /** Market depth decreases smoothly as the base price increases (scaled for 10k+ bulk traders). */
@@ -230,10 +237,18 @@ public class VMarketEngine {
     }
 
     public static double calculateVolumeModifier(int volume, long basePrice) {
-        return volume == 0 ? 0.0 : volumeModifierForDepth(volume, calculateMarketDepth(basePrice));
+        return calculateVolumeModifier(volume, basePrice, VCoinsPricing.MarketTier.STANDARD);
+    }
+
+    public static double calculateVolumeModifier(int volume, long basePrice, VCoinsPricing.MarketTier tier) {
+        return volume == 0 ? 0.0 : volumeModifierForDepth(volume, calculateMarketDepth(basePrice), tier);
     }
 
     static double volumeModifierForDepth(int volume, int depth) {
+        return volumeModifierForDepth(volume, depth, VCoinsPricing.MarketTier.STANDARD);
+    }
+
+    static double volumeModifierForDepth(int volume, int depth, VCoinsPricing.MarketTier tier) {
         if (volume == 0) {
             return 0.0;
         }
@@ -242,19 +257,38 @@ public class VMarketEngine {
         // Progressive elasticity: routine 1-2 item trades barely budge quotes while bulk stacks,
         // shulkers, and meta waves drive sharp surges and crashes across the full cycle range.
         double progressive = Math.pow(absRatio, 1.35);
-        double delta = Math.signum(ratio) * progressive * 0.65;
-        return Math.max(-0.80, Math.min(2.60, delta));
+        if (ratio < 0.0) {
+            return Math.max(-0.80, -progressive * 0.65);
+        }
+        double delta = progressive * 0.65;
+        return switch (tier) {
+            case ABUNDANT_NATURAL -> Math.min(0.50, delta);
+            case STANDARD -> Math.min(2.60, delta);
+            case UNCRAFTABLE_SCARCE -> {
+                // Extreme scarcity acceleration once net buy demand drains past 1x market depth.
+                if (absRatio > 1.0) {
+                    double excess = absRatio - 1.0;
+                    delta += 1.25 * excess * excess;
+                }
+                yield Math.min(MAX_MULTIPLIER, delta);
+            }
+        };
     }
 
     public static double getVolumeModifier(String key, long basePrice, long nowEpoch) {
         MarketItemState state = (isClientThread() ? clientItemStates : serverItemStates).get(key);
-        return state == null ? 0 : calculateVolumeModifier(getDecayedVolume(state, nowEpoch), basePrice);
+        return state == null ? 0 : calculateVolumeModifier(
+                getDecayedVolume(state, nowEpoch), basePrice, VCoinsPricing.getMarketTier(key));
     }
 
-    /** Server-side variant for the simulator, which already knows each item's market depth. */
+    /** Server-side variant for the simulator, which already knows each item's market depth and tier. */
     static double getServerVolumeModifier(String key, int depth, long nowEpoch) {
+        return getServerVolumeModifier(key, depth, VCoinsPricing.getMarketTier(key), nowEpoch);
+    }
+
+    static double getServerVolumeModifier(String key, int depth, VCoinsPricing.MarketTier tier, long nowEpoch) {
         MarketItemState state = serverItemStates.get(key);
-        return state == null ? 0 : volumeModifierForDepth(getDecayedVolume(state, nowEpoch), depth);
+        return state == null ? 0 : volumeModifierForDepth(getDecayedVolume(state, nowEpoch), depth, tier);
     }
 
     public static double getMultiplier(String key) {
@@ -265,14 +299,38 @@ public class VMarketEngine {
         return multiplierAt(key, getEffectiveEpochSecond(), true);
     }
 
+    public static long currentCacheGeneration() {
+        return currentTrendCache().generation();
+    }
+
+    public static boolean isClientContext() {
+        return isClientThread();
+    }
+
     public static double multiplierAt(String key, long epoch, boolean selling) {
         long base = VCoinsPricing.getBasePrice(key);
         if (base <= 0) return 1;
         boolean rare = VCoinsPricing.isRareMarketItem(key);
-        double volume = getVolumeModifier(key, base, epoch);
-        double ordinary = MarketCycle.withPressure(MarketCycle.multiplier(key, rare, epoch),
-                selling ? Math.min(0, volume) : volume, rare);
-        return FarmMetaCycle.apply(key, epoch, ordinary);
+        VCoinsPricing.MarketTier tier = VCoinsPricing.getMarketTier(key);
+        double daily = MarketCycle.multiplier(key, rare, tier, epoch);
+        double metaBaseline = FarmMetaCycle.apply(key, epoch, daily, tier);
+        double rawVolume = getVolumeModifier(key, base, epoch);
+        double effectiveVolume = selling ? Math.min(0.0, rawVolume) : rawVolume;
+        if (effectiveVolume == 0.0) {
+            return metaBaseline;
+        }
+        double inf = FarmMetaCycle.influence(key, epoch);
+        double floor = inf < 0.0 ? MIN_MULTIPLIER : Math.min(metaBaseline, rare ? 0.80 : 0.25);
+        double ceiling = switch (tier) {
+            case ABUNDANT_NATURAL -> ABUNDANT_MAX_MULTIPLIER;
+            case STANDARD -> inf > 0.0 ? STANDARD_MAX_MULTIPLIER
+                    : Math.max(metaBaseline, rare ? 3.0 : STANDARD_MAX_MULTIPLIER);
+            case UNCRAFTABLE_SCARCE -> MAX_MULTIPLIER;
+        };
+        double adjustment = effectiveVolume < 0.0
+                ? (metaBaseline - floor) * Math.max(-0.80, effectiveVolume)
+                : effectiveVolume;
+        return Math.clamp(metaBaseline + adjustment, MIN_MULTIPLIER, ceiling);
     }
 
     public static MarketTrend getTrend(String key) {
@@ -353,6 +411,7 @@ public class VMarketEngine {
     }
 
     static TrendDirection directionForPercent(int percent) {
+        if (percent > 300) return TrendDirection.SURGING;
         return percent > 0 ? TrendDirection.RISING
                 : percent < 0 ? TrendDirection.FALLING : TrendDirection.STABLE;
     }
@@ -363,6 +422,25 @@ public class VMarketEngine {
 
     public static void recordSell(String itemId, int count) {
         if (count > 0) recordNet(itemId, -count);
+    }
+
+    /**
+     * Buyback recovery only neutralizes prior negative oversupply up to zero; it must never
+     * create positive buy demand at a locked historical receipt price.
+     */
+    public static void recordBuybackRecovery(String itemId, int count) {
+        if (count <= 0) return;
+        long now = System.currentTimeMillis() / 1000L;
+        serverItemStates.computeIfPresent(itemId, (k, v) -> {
+            double current = getDecayedExactVolume(v, now);
+            if (current >= 0.0) {
+                return v;
+            }
+            double nextExact = Math.min(0.0, current + count);
+            int nextRounded = (int) Math.round(nextExact);
+            return new MarketItemState(nextRounded, now, nextExact);
+        });
+        serverTrendCache.invalidateKey(itemId);
     }
 
     /** Applies a signed net volume and drops cached trends for this key. */
@@ -402,7 +480,9 @@ public class VMarketEngine {
         if (server == null) return;
         MarketSyncPayload payload = null;
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-            if (player.containerMenu instanceof VTradeScreenHandler || player.containerMenu instanceof VBlackMarketScreenHandler) {
+            if (player.containerMenu instanceof VTradeScreenHandler
+                    || player.containerMenu instanceof VBlackMarketScreenHandler
+                    || player.containerMenu instanceof VPriceHistoryMenu) {
                 if (payload == null) {
                     payload = createSyncPayload();
                 }

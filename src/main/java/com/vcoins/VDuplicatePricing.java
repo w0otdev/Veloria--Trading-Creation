@@ -18,12 +18,34 @@ public final class VDuplicatePricing {
             if (component.value() instanceof net.minecraft.world.item.component.ContainerComponent<?> contents
                     && contents.itemCopies().anyMatch(item -> !item.isEmpty())) return false;
         }
+        var potDecorations = sample.getOrDefault(net.minecraft.core.component.DataComponents.POT_DECORATIONS,
+                net.minecraft.world.level.block.entity.PotDecorations.EMPTY);
+        if (hasValuablePotDecoration(potDecorations.back())
+                || hasValuablePotDecoration(potDecorations.left())
+                || hasValuablePotDecoration(potDecorations.right())
+                || hasValuablePotDecoration(potDecorations.front())) {
+            return false;
+        }
+        if (sample.has(net.minecraft.core.component.DataComponents.SULFUR_CUBE_CONTENT)) {
+            return false;
+        }
+        if (!java.util.Objects.equals(
+                sample.get(net.minecraft.core.component.DataComponents.USE_REMAINDER),
+                sample.getItem().components().get(net.minecraft.core.component.DataComponents.USE_REMAINDER))) {
+            return false;
+        }
         return !sample.has(net.minecraft.core.component.DataComponents.CONTAINER_LOOT)
                 && !sample.has(net.minecraft.core.component.DataComponents.BLOCK_ENTITY_DATA)
                 && !sample.has(net.minecraft.core.component.DataComponents.ENTITY_DATA)
                 && !sample.has(net.minecraft.core.component.DataComponents.BUCKET_ENTITY_DATA)
                 && sample.getOrDefault(net.minecraft.core.component.DataComponents.BEES,
                         net.minecraft.world.item.component.Bees.EMPTY).bees().isEmpty();
+    }
+
+    private static boolean hasValuablePotDecoration(java.util.Optional<net.minecraft.world.item.ItemStackTemplate> side) {
+        if (side.isEmpty()) return false;
+        var template = side.get();
+        return template.item().value() != net.minecraft.world.item.Items.BRICK || !template.components().isEmpty();
     }
 
     public static long getCoinCost(ItemStack sample) {

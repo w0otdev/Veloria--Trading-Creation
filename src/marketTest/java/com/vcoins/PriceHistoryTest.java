@@ -42,12 +42,18 @@ public final class PriceHistoryTest {
     }
 
     private static void testQuantization() {
-        for (double m = VMarketEngine.MIN_MULTIPLIER; m <= VMarketEngine.MAX_MULTIPLIER; m += 0.0137) {
-            double back = VMarketHistory.dequantize(VMarketHistory.quantize(m));
-            require(Math.abs(back - m) <= 0.5 / VMarketHistory.QUANT_SCALE + 1e-12, "Quantization error too large at " + m);
+        double prevQ = 0;
+        for (double m = VMarketEngine.MIN_MULTIPLIER; m <= VMarketEngine.MAX_MULTIPLIER; m *= 1.0317) {
+            char q = VMarketHistory.quantize(m);
+            require(q >= prevQ, "Log quantization must stay monotonic at " + m);
+            prevQ = q;
+            double back = VMarketHistory.dequantize(q);
+            double relErr = Math.abs(back - m) / m;
+            require(relErr <= VMarketHistory.MAX_RELATIVE_ERROR + 1e-9,
+                    "Quantization relative error too large at " + m + ": " + relErr);
         }
         require(VMarketHistory.quantize(Double.NaN) == 1, "NaN quantizes to the floor");
-        require(VMarketHistory.quantize(99.0) == 65_535, "Overflow clamps to the ceiling");
+        require(VMarketHistory.quantize(500.0) == 65_535, "Overflow clamps to the ceiling");
     }
 
     private static void testRingBuffersAndCandles() {
@@ -102,6 +108,13 @@ public final class PriceHistoryTest {
         require(p.close().length >= 2, "Dynamic series is backfilled for the long tier");
         VMarketHistory.snapshot(dynamicKey);
         require(VMarketHistory.seriesCount() == before + 1, "Repeated requests reuse the dynamic series");
+        require(VMarketHistory.snapshot("minecraft:diamond_sword|minecraft:not_a_real_enchant") == null,
+                "Unknown enchantment dynamic keys are rejected");
+        require(VMarketHistory.snapshot("minecraft:diamond_sword|minecraft:unbreaking,minecraft:mending") == null,
+                "Unsorted enchantment dynamic keys are rejected");
+        require(VMarketHistory.snapshot("minecraft:diamond_sword|") == null,
+                "Empty dynamic suffix keys are rejected");
+        require(VMarketHistory.seriesCount() == before + 1, "Invalid dynamic keys never allocate ring buffers");
     }
 
     private static void testPayloadRoundTrip() {

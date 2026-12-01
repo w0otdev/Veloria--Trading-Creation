@@ -62,6 +62,8 @@ public class VTradeScreenHandler extends AbstractContainerMenu {
     private String searchQuery = "";
     private int scrollOffset;
     private int maxRows;
+    private ItemStack lastSoldSample = ItemStack.EMPTY;
+    private long lastSoldAtMs = 0L;
 
     public VTradeScreenHandler(int syncId, Inventory playerInventory) {
         super(VCoinsMod.VTRADE_SCREEN_HANDLER, syncId);
@@ -110,7 +112,12 @@ public class VTradeScreenHandler extends AbstractContainerMenu {
 
     public boolean handleDuplicate(ServerPlayer player, int inventorySlotIndex) {
         if (player != this.player || inventorySlotIndex < 0 || inventorySlotIndex >= player.getInventory().getContainerSize()
-                || !player.isAlive() || player.isRemoved()) {
+                || !player.isAlive() || player.isRemoved() || player.isCreative() || player.isSpectator()) {
+            return false;
+        }
+        if (player.getInventory().getFreeSlot() < 0) {
+            player.sendOverlayMessage(Component.translatable("vcoins.gift.open_failed").withStyle(ChatFormatting.RED));
+            sendSoundToPlayer(player, SoundEvents.VILLAGER_NO, 1.0f, 1.0f);
             return false;
         }
 
@@ -171,6 +178,7 @@ public class VTradeScreenHandler extends AbstractContainerMenu {
 
     public void setCategory(ShopCategory category) {
         if (player.level().isClientSide()) return;
+        if (category == ShopCategory.BLACK_MARKET) return;
         this.currentCategory = category == null ? ShopCategory.ALL : category;
         this.scrollOffset = 0;
         bumpViewRevision();
@@ -259,7 +267,7 @@ public class VTradeScreenHandler extends AbstractContainerMenu {
             return filteredBuyback().stream().map(BuybackEntry::stack).toList();
         }
         if (currentCategory == ShopCategory.BLACK_MARKET) {
-            return filterList(VBlackMarket.getDailyItems());
+            return List.of();
         }
 
         List<ItemStack> items = new ArrayList<>();
@@ -332,6 +340,10 @@ public class VTradeScreenHandler extends AbstractContainerMenu {
 
         if (actionType == ContainerInput.QUICK_MOVE && slotIndex >= SHOP_SLOT_COUNT) {
             if (!player.level().isClientSide()) {
+                if (player.isCreative() || player.isSpectator()) {
+                    rejectTrade(player);
+                    return;
+                }
                 sellPlayerSlot(player, slotIndex);
             }
             return;
@@ -342,6 +354,10 @@ public class VTradeScreenHandler extends AbstractContainerMenu {
 
     public void handleTransaction(ServerPlayer player, int slotIndex, boolean buyStack) {
         if (player != this.player || slotIndex < 0 || slotIndex >= SHOP_SLOT_COUNT || !player.isAlive() || player.isRemoved()) {
+            return;
+        }
+        if (player.isCreative() || player.isSpectator()) {
+            rejectTrade(player);
             return;
         }
 
@@ -436,7 +452,7 @@ public class VTradeScreenHandler extends AbstractContainerMenu {
             player.getInventory().placeItemBackInInventory(targetHistoryStack.copy(), Prediction.SERVER_ONLY);
             VCoinsState.checkpoint((ServerPlayer) player);
             String buybackItemId = VCoinsPricing.getSellMarketKey(targetHistoryStack);
-            VMarketEngine.recordBuy(buybackItemId, targetHistoryStack.getCount());
+            VMarketEngine.recordBuybackRecovery(buybackItemId, targetHistoryStack.getCount());
             if (player.level().getServer() != null) {
                 VMarketEngine.syncToActiveShoppers(player.level().getServer());
             }
@@ -526,6 +542,8 @@ public class VTradeScreenHandler extends AbstractContainerMenu {
         VCoinsState.addCoins(player.getUUID(), total);
         VCoinsMod.syncCoins((ServerPlayer) player);
         addBuyback(player, stack.copy(), unitPrice);
+        this.lastSoldSample = stack.copyWithCount(1);
+        this.lastSoldAtMs = System.currentTimeMillis();
         slot.setByPlayer(ItemStack.EMPTY);
         VCoinsState.checkpoint((ServerPlayer) player);
         VMarketEngine.recordSell(soldItemId, count);
@@ -537,6 +555,167 @@ public class VTradeScreenHandler extends AbstractContainerMenu {
         player.sendOverlayMessage(Component.translatable("vcoins.message.sell_success",
                 count, stack.getHoverName(), formatNumber(total)).withStyle(ChatFormatting.GREEN));
         updateShopItems();
+    }
+
+    /** Swipe-sell (Shift+Drag) skips protected valuables so accidental drags never sell gear or relics. */
+    public void handleSwipeSellSlot(ServerPlayer serverPlayer, int menuSlotIndex) {
+        if (serverPlayer != this.player || !serverPlayer.isAlive() || serverPlayer.isRemoved()) return;
+        if (menuSlotIndex < SHOP_SLOT_COUNT || menuSlotIndex >= this.slots.size()) return;
+        Slot slot = this.slots.get(menuSlotIndex);
+        if (slot == null || !slot.hasItem()) return;
+        ItemStack stack = slot.getItem();
+        if (stack.isEmpty() || isProtectedFromBulkSell(stack)) return;
+        if (getSellPrice(stack) <= 0) return;
+        sellPlayerSlot(serverPlayer, menuSlotIndex);
+    }
+
+    /** Sells 1 unit from a player inventory slot (Alt + Wheel Down). */
+    public void handleSellOneFromSlot(ServerPlayer serverPlayer, int menuSlotIndex) {
+        if (serverPlayer != this.player || !serverPlayer.isAlive() || serverPlayer.isRemoved()) return;
+        if (menuSlotIndex < SHOP_SLOT_COUNT || menuSlotIndex >= this.slots.size()) return;
+        Slot slot = this.slots.get(menuSlotIndex);
+        if (slot == null || !slot.hasItem()) return;
+        ItemStack stack = slot.getItem();
+        if (stack.isEmpty() || stack.getCount() <= 0) return;
+
+        long unitPrice = getSellPrice(stack);
+        if (unitPrice <= 0) {
+            rejectTrade(serverPlayer);
+            return;
+        }
+
+        ItemStack soldSingle = stack.copyWithCount(1);
+        String soldKey = VCoinsPricing.getSellMarketKey(soldSingle);
+        VCoinsState.addCoins(serverPlayer.getUUID(), unitPrice);
+        VCoinsMod.syncCoins(serverPlayer);
+        addBuyback(serverPlayer, soldSingle, unitPrice);
+        if (stack.getCount() <= 1) {
+            slot.setByPlayer(ItemStack.EMPTY);
+        } else {
+            stack.shrink(1);
+            slot.setChanged();
+        }
+        VCoinsState.checkpoint(serverPlayer);
+        VMarketEngine.recordSell(soldKey, 1);
+        if (serverPlayer.level().getServer() != null) {
+            VMarketEngine.syncToActiveShoppers(serverPlayer.level().getServer());
+        }
+        sendSoundToPlayer(serverPlayer, SoundEvents.EXPERIENCE_ORB_PICKUP, 0.7f, 1.35f);
+        serverPlayer.sendOverlayMessage(Component.translatable("vcoins.message.sell_success",
+                1, soldSingle.getHoverName(), formatNumber(unitPrice)).withStyle(ChatFormatting.GREEN));
+        updateShopItems();
+    }
+
+    /** Sells 1 matching unprotected item from inventory matching a displayed shop slot (Alt + Wheel Down on shop). */
+    public void handleSellOneMatchingShopSlot(ServerPlayer serverPlayer, int shopSlotIndex) {
+        if (serverPlayer != this.player || !serverPlayer.isAlive() || serverPlayer.isRemoved()) return;
+        if (currentCategory == ShopCategory.BUYBACK || shopSlotIndex < 0 || shopSlotIndex >= SHOP_SLOT_COUNT) return;
+        Slot shopSlot = this.slots.get(shopSlotIndex);
+        if (shopSlot == null || !shopSlot.hasItem()) return;
+        ItemStack target = shopSlot.getItem();
+        if (target.isEmpty()) return;
+
+        for (int menuIdx = SHOP_SLOT_COUNT; menuIdx < this.slots.size(); menuIdx++) {
+            Slot invSlot = this.slots.get(menuIdx);
+            if (invSlot == null || !invSlot.hasItem()) continue;
+            ItemStack candidate = invSlot.getItem();
+            if (!isProtectedFromBulkSell(candidate) && ItemStack.isSameItemSameComponents(candidate, target)) {
+                handleSellOneFromSlot(serverPlayer, menuIdx);
+                return;
+            }
+        }
+        sendSoundToPlayer(serverPlayer, SoundEvents.VILLAGER_NO, 0.75f, 1.1f);
+    }
+
+    /** Buys 1 plain item matching a player inventory slot (Alt + Wheel Up on inventory). */
+    public void handleBuyOneMatchingInventorySlot(ServerPlayer serverPlayer, int menuSlotIndex) {
+        if (serverPlayer != this.player || !serverPlayer.isAlive() || serverPlayer.isRemoved()) return;
+        if (menuSlotIndex < SHOP_SLOT_COUNT || menuSlotIndex >= this.slots.size()) return;
+        Slot slot = this.slots.get(menuSlotIndex);
+        if (slot == null || !slot.hasItem()) return;
+        ItemStack sample = slot.getItem();
+        if (sample.isEmpty() || !sample.getComponentsPatch().isEmpty() || !VCoinsPricing.isTradeable(sample.getItem())) {
+            rejectTrade(serverPlayer);
+            return;
+        }
+        ItemStack plain = new ItemStack(sample.getItem(), 1);
+        long unitPrice = getBuyPrice(plain);
+        if (unitPrice <= 0) {
+            rejectTrade(serverPlayer);
+            return;
+        }
+        if (!tryCharge(serverPlayer, unitPrice)) {
+            return;
+        }
+        serverPlayer.getInventory().placeItemBackInInventory(plain.copy(), Prediction.SERVER_ONLY);
+        VCoinsState.checkpoint(serverPlayer);
+        VMarketEngine.recordBuy(VCoinsPricing.getMarketKey(plain), 1);
+        if (serverPlayer.level().getServer() != null) {
+            VMarketEngine.syncToActiveShoppers(serverPlayer.level().getServer());
+        }
+        sendSoundToPlayer(serverPlayer, SoundEvents.ITEM_PICKUP, 0.8f, 1.3f);
+        serverPlayer.sendOverlayMessage(Component.translatable("vcoins.message.buy_success",
+                1, plain.getHoverName(), formatNumber(unitPrice)).withStyle(ChatFormatting.GREEN));
+        updateShopItems();
+    }
+
+    /** Sells all unprotected inventory stacks matching the clicked slot (Ctrl + Shift + Click). */
+    public void handleSellMatchingSlot(ServerPlayer serverPlayer, int menuSlotIndex) {
+        if (serverPlayer != this.player || !serverPlayer.isAlive() || serverPlayer.isRemoved()) return;
+        if (menuSlotIndex < SHOP_SLOT_COUNT || menuSlotIndex >= this.slots.size()) return;
+        Slot slot = this.slots.get(menuSlotIndex);
+        if (slot == null || !slot.hasItem()) return;
+        ItemStack sample = slot.getItem().copyWithCount(1);
+        if (sample.isEmpty() || isProtectedFromBulkSell(sample)) {
+            rejectTrade(serverPlayer);
+            return;
+        }
+        sellMatchingStacks(serverPlayer, sample);
+    }
+
+    /** Sells all remaining unprotected inventory stacks matching the just-sold item (Shift + Double-Click). */
+    public void handleSellLastMatching(ServerPlayer serverPlayer) {
+        if (serverPlayer != this.player || !serverPlayer.isAlive() || serverPlayer.isRemoved()) return;
+        if (this.lastSoldSample.isEmpty() || System.currentTimeMillis() - this.lastSoldAtMs > 1000L) return;
+        ItemStack sample = this.lastSoldSample;
+        if (isProtectedFromBulkSell(sample)) return;
+        sellMatchingStacks(serverPlayer, sample);
+    }
+
+    private void sellMatchingStacks(ServerPlayer serverPlayer, ItemStack sample) {
+        int totalCount = 0;
+        long totalEarned = 0L;
+        for (int inventorySlot = 0; inventorySlot < 36; inventorySlot++) {
+            ItemStack stack = playerInventory.getItem(inventorySlot);
+            if (stack.isEmpty() || stack.getCount() <= 0 || isProtectedFromBulkSell(stack)) continue;
+            if (!ItemStack.isSameItemSameComponents(stack, sample)) continue;
+
+            long unitPrice = getSellPrice(stack);
+            if (unitPrice <= 0) continue;
+
+            int count = stack.getCount();
+            String soldItemId = VCoinsPricing.getSellMarketKey(stack);
+            VMarketEngine.recordSell(soldItemId, count);
+            long stackValue = safeMultiply(unitPrice, count);
+            totalEarned = totalEarned > Long.MAX_VALUE - stackValue ? Long.MAX_VALUE : totalEarned + stackValue;
+            totalCount += count;
+            addBuyback(serverPlayer, stack.copy(), unitPrice);
+            playerInventory.setItem(inventorySlot, ItemStack.EMPTY);
+        }
+
+        if (totalEarned > 0L) {
+            VCoinsState.addCoins(serverPlayer.getUUID(), totalEarned);
+            VCoinsState.checkpoint(serverPlayer);
+            VCoinsMod.syncCoins(serverPlayer);
+            if (serverPlayer.level().getServer() != null) {
+                VMarketEngine.syncToActiveShoppers(serverPlayer.level().getServer());
+            }
+            sendSoundToPlayer(serverPlayer, SoundEvents.EXPERIENCE_ORB_PICKUP, 0.9f, 1.25f);
+            sendSoundToPlayer(serverPlayer, SoundEvents.BUNDLE_DROP_CONTENTS, 0.7f, 1.3f);
+            serverPlayer.sendOverlayMessage(Component.translatable("vcoins.message.sell_success",
+                    totalCount, sample.getHoverName(), formatNumber(totalEarned)).withStyle(ChatFormatting.GREEN));
+            updateShopItems();
+        }
     }
 
     private static void rejectTrade(Player player) {
@@ -588,7 +767,8 @@ public class VTradeScreenHandler extends AbstractContainerMenu {
     }
 
     public void sellAll() {
-        if (player.level().isClientSide() || !player.isAlive() || player.isRemoved()) {
+        if (player.level().isClientSide() || !player.isAlive() || player.isRemoved()
+                || player.isCreative() || player.isSpectator()) {
             return;
         }
 

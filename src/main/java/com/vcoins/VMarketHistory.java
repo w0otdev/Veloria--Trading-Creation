@@ -33,8 +33,17 @@ public final class VMarketHistory {
     public static final int LONG_CAPACITY = 240;
     public static final int LONG_INTERVAL_SECONDS = 30;
 
-    /** Fixed-point scale; 65535 / 16000 covers the full 0.05x–4.0x market range. */
-    public static final double QUANT_SCALE = 16_000.0;
+    /**
+     * Log-scale 16-bit quantization covering 0.04x to 128.0x (+12,700%) with uniform ~0.006%
+     * relative precision everywhere while staying strictly monotonic for raw-char min/max candles.
+     */
+    public static final double QUANT_MIN = 0.04;
+    public static final double QUANT_MAX = 128.0;
+    private static final double LOG_MIN = Math.log(QUANT_MIN);
+    private static final double LOG_SPAN = Math.log(QUANT_MAX / QUANT_MIN);
+    private static final double INV_LOG_SPAN = 65_534.0 / LOG_SPAN;
+    private static final double STEP_LOG = LOG_SPAN / 65_534.0;
+    public static final double MAX_RELATIVE_ERROR = (Math.exp(STEP_LOG) - 1.0) * 0.5;
     public static final int MAX_KEY_LENGTH = 256;
 
     private static final int MAX_DYNAMIC_SERIES = 256;
@@ -81,13 +90,16 @@ public final class VMarketHistory {
     // ── Quantisation ─────────────────────────────────────────────────────────
 
     public static char quantize(double multiplier) {
-        if (!Double.isFinite(multiplier)) return 1;
-        long q = Math.round(multiplier * QUANT_SCALE);
+        if (!Double.isFinite(multiplier) || multiplier <= QUANT_MIN) return 1;
+        if (multiplier >= QUANT_MAX) return 65_535;
+        long q = 1L + Math.round((Math.log(multiplier) - LOG_MIN) * INV_LOG_SPAN);
         return (char) Math.clamp(q, 1L, 65_535L);
     }
 
     public static double dequantize(char value) {
-        return value / QUANT_SCALE;
+        if (value <= 1) return QUANT_MIN;
+        if (value >= 65_535) return QUANT_MAX;
+        return QUANT_MIN * Math.exp((value - 1) * STEP_LOG);
     }
 
     // ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -228,7 +240,7 @@ public final class VMarketHistory {
         if (liveSamples == 0L || key == null || key.isEmpty() || key.length() > MAX_KEY_LENGTH) return null;
         Series s = seriesByKey.get(key);
         if (s == null) {
-            if (VCoinsPricing.getBasePrice(key) <= 0L) return null;
+            if (!isValidDynamicMarketKey(key)) return null;
             s = createDynamic(key);
         }
         s.lastRequestedEpoch = liveLatestEpoch;
@@ -307,6 +319,41 @@ public final class VMarketHistory {
         seriesList.add(s);
         dynamicCount++;
         return s;
+    }
+
+    /**
+     * Rejects synthetic/spoofed dynamic keys so untrusted clients cannot evict legitimate
+     * enchanted-item history series by appending arbitrary suffixes after '|'.
+     */
+    private static boolean isValidDynamicMarketKey(String key) {
+        if (VCoinsPricing.getBasePrice(key) <= 0L) return false;
+        int sep = key.indexOf('|');
+        if (sep < 0) {
+            net.minecraft.resources.Identifier itemLoc = net.minecraft.resources.Identifier.tryParse(key);
+            return itemLoc != null && net.minecraft.core.registries.BuiltInRegistries.ITEM.containsKey(itemLoc);
+        }
+        String base = key.substring(0, sep);
+        net.minecraft.resources.Identifier itemLoc = net.minecraft.resources.Identifier.tryParse(base);
+        if (itemLoc == null || !net.minecraft.core.registries.BuiltInRegistries.ITEM.containsKey(itemLoc)) {
+            return false;
+        }
+        String enchantPart = key.substring(sep + 1);
+        if (enchantPart.isEmpty()) return false;
+        String[] enchants = enchantPart.split(",", -1);
+        if (enchants.length > 16) return false;
+        String prev = null;
+        var enchantLookupOpt = VBlackMarket.getRegistryLookup().lookup(net.minecraft.core.registries.Registries.ENCHANTMENT);
+        for (String ench : enchants) {
+            if (ench.isEmpty() || (prev != null && prev.compareTo(ench) >= 0)) return false;
+            net.minecraft.resources.Identifier enchLoc = net.minecraft.resources.Identifier.tryParse(ench);
+            if (enchLoc == null) return false;
+            if (enchantLookupOpt.isPresent()) {
+                var rk = net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.ENCHANTMENT, enchLoc);
+                if (enchantLookupOpt.get().get(rk).isEmpty()) return false;
+            }
+            prev = ench;
+        }
+        return true;
     }
 
     // ── Networking (server thread entry point) ───────────────────────────────

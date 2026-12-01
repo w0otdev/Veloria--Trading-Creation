@@ -46,7 +46,13 @@ public class VDuplicateScreenHandler extends AbstractContainerMenu {
 
     public boolean handleDuplicate(ServerPlayer player, int slotIndex) {
         if (player != this.player || !player.isAlive() || player.isRemoved()
+                || player.isCreative() || player.isSpectator()
                 || slotIndex < 0 || slotIndex >= player.getInventory().getContainerSize()) {
+            return false;
+        }
+        if (player.getInventory().getFreeSlot() < 0) {
+            player.sendOverlayMessage(Component.translatable("vcoins.gift.open_failed").withStyle(ChatFormatting.RED));
+            VTradeScreenHandler.sendSoundToPlayer(player, SoundEvents.VILLAGER_NO, 1.0f, 1.0f);
             return false;
         }
 

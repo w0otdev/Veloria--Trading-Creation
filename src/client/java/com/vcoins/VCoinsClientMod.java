@@ -36,6 +36,7 @@ public class VCoinsClientMod implements ClientModInitializer {
         net.minecraft.client.gui.screens.MenuScreens.register(VCoinsMod.VTRADE_SCREEN_HANDLER, VTradeScreen::new);
         net.minecraft.client.gui.screens.MenuScreens.register(VCoinsMod.VDUPLICATE_SCREEN_HANDLER, VDuplicateScreen::new);
         net.minecraft.client.gui.screens.MenuScreens.register(VCoinsMod.VBLACK_MARKET_SCREEN_HANDLER, VBlackMarketScreen::new);
+        net.minecraft.client.gui.screens.MenuScreens.register(VCoinsMod.VPRICE_HISTORY_MENU, VPriceHistoryScreen::new);
     }
 
     private static void registerKeybindings() {
@@ -84,6 +85,16 @@ public class VCoinsClientMod implements ClientModInitializer {
 
         ClientPlayNetworking.registerGlobalReceiver(PriceHistoryPayload.ID, (payload, context) ->
                 context.client().execute(() -> PriceHistoryClient.accept(payload)));
+
+        ClientPlayNetworking.registerGlobalReceiver(GiftBoxEventPayload.ID, (payload, context) ->
+                context.client().execute(() -> {
+                    var client = context.client();
+                    if (client.gui != null && client.gui.screen() instanceof VGiftBoxScreen giftScreen) {
+                        giftScreen.handleGiftEvent(payload);
+                    } else if (payload.opened() && client.gui != null && client.gui.screen() == null) {
+                        client.setScreenAndShow(new VGiftBoxRevealScreen(payload));
+                    }
+                }));
     }
 
     private static void registerTooltips() {
@@ -92,6 +103,13 @@ public class VCoinsClientMod implements ClientModInitializer {
         net.fabricmc.fabric.api.client.item.v1.ItemTooltipCallback.EVENT.register((stack, tooltipContext, tooltipType, lines) -> {
             VeloriaTooltip.removeDebugLines(lines, stack);
             if (VBlackMarket.isRomanGodItem(stack)) {
+                // Legacy Mythic items baked "Free" into their lore; show the stored valuation instead.
+                long relicPrice = VBlackMarket.getRomanGodItemPrice(stack);
+                if (relicPrice > 0) {
+                    lines.replaceAll(line -> line.getContents() instanceof net.minecraft.network.chat.contents.TranslatableContents text
+                            && text.getKey().equals("vcoins.black_market.free_claim")
+                            ? VBlackMarket.blackMarketValuationLine(relicPrice) : line);
+                }
                 // Keep the vanilla title component intact: anvil names can contain nested styles.
                 // Only wrap the lore; flattening the title loses colors and obfuscated text.
                 var font = net.minecraft.client.Minecraft.getInstance().font;

@@ -7,37 +7,101 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class MarketCycle {
     private static final long DAY_SECONDS = 86400L;
     public static final double CRASH_PROBABILITY = 0.005; // 0.5% of wave troughs
+    /** 6% of waves for scarce uncraftable items trigger an extreme scarcity squeeze (+1,000% to +4,400%). */
+    public static final double SCARCITY_SPIKE_PROBABILITY = 0.06;
+    public static final double ABUNDANT_WAVE_MAX = 1.45;
+    public static final double SCARCE_SPIKE_MIN = 11.0;
+    public static final double SCARCE_SPIKE_MAX = 45.0;
 
     /**
      * Wave shape (trough → peak → next trough) only changes every 6–10 days per item, but quotes
      * are read thousands of times per second. Caching it removes three {@link Random} seedings and
      * three {@code pow} calls from every quote; the output is bit-for-bit identical.
      */
-    private record Wave(long index, boolean rare, double trough, double peak, double nextTrough) {}
+    private record Wave(long index, boolean rare, VCoinsPricing.MarketTier tier,
+                        double trough, double peak, double nextTrough) {}
     private static final int WAVE_CACHE_LIMIT = 16_384;
     private static final ConcurrentHashMap<String, Wave> WAVES = new ConcurrentHashMap<>();
 
     private MarketCycle() {}
 
     public static double multiplier(String itemId, boolean rare, long epochSecond) {
-        long hash = Integer.toUnsignedLong(itemId.hashCode());
+        return multiplier(itemId, rare, VCoinsPricing.MarketTier.STANDARD, epochSecond);
+    }
+
+    public static double multiplier(String itemId, boolean rare, VCoinsPricing.MarketTier tier, long epochSecond) {
+        String waveKey = canonicalWaveKey(itemId);
+        long hash = Integer.toUnsignedLong(waveKey.hashCode());
         long duration = (6 + hash % 5) * DAY_SECONDS; // 6–10 days per wave
         long shifted = epochSecond + hash % duration;
         long wave = Math.floorDiv(shifted, duration);
         double phase = Math.floorMod(shifted, duration) / (double) duration;
-        Wave shape = wave(itemId, hash, wave, rare);
+        Wave shape = wave(waveKey, hash, wave, rare, tier);
         if (phase < 0.35) return interpolate(shape.trough(), shape.peak(), phase / 0.35);
         if (phase < 0.50) return shape.peak();
         if (phase < 0.90) return interpolate(shape.peak(), shape.nextTrough(), (phase - 0.50) / 0.40);
         return shape.nextTrough();
     }
 
-    private static Wave wave(String itemId, long hash, long wave, boolean rare) {
+    /** Reversible compressed/uncompressed commodity forms share one wave so 9x9 crafting cannot arbitrage waves. */
+    static String canonicalWaveKey(String itemId) {
+        if (itemId == null) return "";
+        int sep = itemId.indexOf('|');
+        String base = sep < 0 ? itemId : itemId.substring(0, sep);
+        String mapped = switch (base) {
+            case "minecraft:coal_block" -> "minecraft:coal";
+            case "minecraft:iron_block", "minecraft:iron_nugget",
+                 "minecraft:iron_sword", "minecraft:iron_pickaxe", "minecraft:iron_axe",
+                 "minecraft:iron_shovel", "minecraft:iron_hoe", "minecraft:iron_spear",
+                 "minecraft:iron_helmet", "minecraft:iron_chestplate", "minecraft:iron_leggings", "minecraft:iron_boots" -> "minecraft:iron_ingot";
+            case "minecraft:raw_iron_block" -> "minecraft:raw_iron";
+            case "minecraft:copper_block", "minecraft:copper_nugget",
+                 "minecraft:copper_sword", "minecraft:copper_pickaxe", "minecraft:copper_axe",
+                 "minecraft:copper_shovel", "minecraft:copper_hoe", "minecraft:copper_spear",
+                 "minecraft:copper_helmet", "minecraft:copper_chestplate", "minecraft:copper_leggings", "minecraft:copper_boots" -> "minecraft:copper_ingot";
+            case "minecraft:raw_copper_block" -> "minecraft:raw_copper";
+            case "minecraft:gold_block", "minecraft:gold_nugget",
+                 "minecraft:golden_sword", "minecraft:golden_pickaxe", "minecraft:golden_axe",
+                 "minecraft:golden_shovel", "minecraft:golden_hoe", "minecraft:golden_spear",
+                 "minecraft:golden_helmet", "minecraft:golden_chestplate", "minecraft:golden_leggings", "minecraft:golden_boots" -> "minecraft:gold_ingot";
+            case "minecraft:raw_gold_block" -> "minecraft:raw_gold";
+            case "minecraft:redstone_block" -> "minecraft:redstone";
+            case "minecraft:lapis_block" -> "minecraft:lapis_lazuli";
+            case "minecraft:emerald_block" -> "minecraft:emerald";
+            case "minecraft:diamond_block",
+                 "minecraft:diamond_sword", "minecraft:diamond_pickaxe", "minecraft:diamond_axe",
+                 "minecraft:diamond_shovel", "minecraft:diamond_hoe", "minecraft:diamond_spear",
+                 "minecraft:diamond_helmet", "minecraft:diamond_chestplate", "minecraft:diamond_leggings", "minecraft:diamond_boots" -> "minecraft:diamond";
+            case "minecraft:netherite_block",
+                 "minecraft:netherite_sword", "minecraft:netherite_pickaxe", "minecraft:netherite_axe",
+                 "minecraft:netherite_shovel", "minecraft:netherite_hoe", "minecraft:netherite_spear",
+                 "minecraft:netherite_helmet", "minecraft:netherite_chestplate", "minecraft:netherite_leggings", "minecraft:netherite_boots" -> "minecraft:netherite_ingot";
+            case "minecraft:slime_block" -> "minecraft:slime_ball";
+            case "minecraft:hay_block" -> "minecraft:wheat";
+            case "minecraft:dried_kelp_block" -> "minecraft:dried_kelp";
+            case "minecraft:resin_block" -> "minecraft:resin_clump";
+            case "minecraft:bone_block" -> "minecraft:bone_meal";
+            default -> base;
+        };
+        return sep < 0 ? mapped : mapped + itemId.substring(sep);
+    }
+
+    private static Wave wave(String itemId, long hash, long wave, boolean rare, VCoinsPricing.MarketTier tier) {
         Wave cached = WAVES.get(itemId);
-        if (cached != null && cached.index() == wave && cached.rare() == rare) return cached;
+        if (cached != null && cached.index() == wave && cached.rare() == rare && cached.tier() == tier) return cached;
         Random random = random(hash, wave, 73L);
-        double peak = 1.0 + (rare ? 2.0 : 3.0) * (0.05 + 0.95 * Math.pow(random.nextDouble(), 2));
-        Wave computed = new Wave(wave, rare, trough(hash, wave, rare), peak, trough(hash, wave + 1, rare));
+        double peak = switch (tier) {
+            case ABUNDANT_NATURAL -> 1.0 + (ABUNDANT_WAVE_MAX - 1.0) * (0.05 + 0.95 * Math.pow(random.nextDouble(), 2));
+            case STANDARD -> 1.0 + (rare ? 2.0 : 3.0) * (0.05 + 0.95 * Math.pow(random.nextDouble(), 2));
+            case UNCRAFTABLE_SCARCE -> {
+                Random scarcityRng = random(hash, wave, 137L);
+                if (scarcityRng.nextDouble() < SCARCITY_SPIKE_PROBABILITY) {
+                    yield SCARCE_SPIKE_MIN + (SCARCE_SPIKE_MAX - SCARCE_SPIKE_MIN) * Math.pow(random.nextDouble(), 2.0);
+                }
+                yield 1.0 + (rare ? 2.5 : 3.5) * (0.05 + 0.95 * Math.pow(random.nextDouble(), 2));
+            }
+        };
+        Wave computed = new Wave(wave, rare, tier, trough(hash, wave, rare), peak, trough(hash, wave + 1, rare));
         // Enchanted variant keys are open-ended; a full reset keeps the cache bounded.
         if (WAVES.size() >= WAVE_CACHE_LIMIT) WAVES.clear();
         WAVES.put(itemId, computed);

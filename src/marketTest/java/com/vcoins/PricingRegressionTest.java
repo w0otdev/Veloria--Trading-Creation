@@ -68,9 +68,8 @@ public final class PricingRegressionTest {
         long epoch = 50 * FarmMetaCycle.CYCLE_SECONDS + FarmMetaCycle.CYCLE_SECONDS / 2;
         for (String key : VCoinsPricing.getAllPrices().keySet()) {
             if (VCoinsPricing.getBasePrice(key) <= 0) continue;
-            double ordinary = MarketCycle.withPressure(VMarketEngine.getDailyMultiplier(key, epoch), 0,
-                    VCoinsPricing.isRareMarketItem(key));
-            double expected = FarmMetaCycle.apply(key, epoch, ordinary);
+            double ordinary = VMarketEngine.getDailyMultiplier(key, epoch);
+            double expected = FarmMetaCycle.apply(key, epoch, ordinary, VCoinsPricing.getMarketTier(key));
             require(VMarketEngine.multiplierAt(key, epoch, false) == expected, "Every catalogue buy uses live farm cycle: " + key);
             require(VMarketEngine.multiplierAt(key, epoch, true) == expected, "Every catalogue sell uses live farm cycle: " + key);
         }
@@ -121,7 +120,11 @@ public final class PricingRegressionTest {
             require(!VCoinsPricing.isPvpSupportItem(id), "Non-support price excluded: " + id);
         require(VCoinsPricing.getBasePrice("minecraft:ender_pearl") == 1_200L, "Pearl support price doubled");
         require(VCoinsPricing.getBasePrice("minecraft:obsidian") == 16_000L, "Obsidian support price doubled");
-        require(VCoinsPricing.getBasePrice("minecraft:splash_potion") == 26_000L, "Fallback potion price doubled");
+        // Potions keep the support premium in the catalogue, but the brewing chain
+        // (water bottle + gunpowder) now caps them so filling bottles cannot farm coins.
+        require(VCoinsPricing.isPvpSupportItem("minecraft:splash_potion"), "Splash potion stays a support item");
+        require(VCoinsPricing.getBasePrice("minecraft:splash_potion") > VCoinsPricing.getBasePrice("minecraft:potion")
+                && VCoinsPricing.getBasePrice("minecraft:splash_potion") < 26_000L, "Splash potion follows its brewing cost");
         var before = VCoinsPricing.getAllPrices();
         VCoinsPricing.init();
         require(before.equals(VCoinsPricing.getAllPrices()), "Reinitialization does not compound premium");
@@ -192,7 +195,8 @@ public final class PricingRegressionTest {
             long buy = VCoinsPricing.getPrice(stack);
             long sell = VCoinsPricing.getSellPrice(stack);
             require(buy > previousBuy && sell >= previousSell, "Higher levels increase buy and resale value");
-            require(sell == buy * 75 / 100, "Enchanted books sell at 75 percent");
+            require(sell == Math.max(1L, buy * VCoinsPricing.ENCHANTMENT_SELL_PERCENT / 100),
+                    "Enchanted books sell at reduced anti-farm rate");
             require(sell < buy, "Buy/sell spread");
             previousBuy = buy;
             previousSell = sell;
@@ -211,7 +215,7 @@ public final class PricingRegressionTest {
                 last = price;
             }
         }
-        // Renewable books stay affordable while max levels retain meaningful value.
+        // Renewable books stay expensive to buy (preserving progression) while selling at 1%.
         require(VCoinsPricing.getReferencePrice(book(Enchantments.EFFICIENCY, 5)) == 1_925_000L * VCoinsPricing.getTierPricePercent(new ItemStack(Items.ENCHANTED_BOOK)) / 100, "Efficiency V balanced price");
         require(VCoinsPricing.getReferencePrice(book(Enchantments.EFFICIENCY, 1)) == 110_000L * VCoinsPricing.getTierPricePercent(new ItemStack(Items.ENCHANTED_BOOK)) / 100, "Efficiency I entry price");
         require(VCoinsPricing.getReferencePrice(book(Enchantments.MENDING, 1)) == 1_300_000L * VCoinsPricing.getTierPricePercent(new ItemStack(Items.ENCHANTED_BOOK)) / 100, "Mending balanced price");
@@ -324,7 +328,7 @@ public final class PricingRegressionTest {
         require(VCoinsPricing.getBuybackPrice(godMin) == 0, "God relic has no buyback quote");
         require(VDuplicatePricing.getCoinCost(godMin) == 0, "God relic cannot become a cheap duplicate");
         require(VBlackMarket.getRomanGodItemPrice(godMin) == 300_000_000L, "God item minimum price 300M");
-        require(VBlackMarket.getDiscountedPrice(godMin, 100) == 0L, "Legend claim is free");
+        require(VBlackMarket.getDiscountedPrice(godMin, 100) == 300_000_000L, "Legend costs its Black Market valuation");
         require(VBlackMarket.getDiscountPercent(godMin, 100) == 0, "God item has 0 discount (fixed prestige price)");
         if (godMin.getMaxDamage() > 0) {
             require(godMin.getMaxDamage() - godMin.getDamageValue() >= 200, "Durability >= 200 at minimum price: " + (godMin.getMaxDamage() - godMin.getDamageValue()));
@@ -426,6 +430,42 @@ public final class PricingRegressionTest {
         double before = VMarketEngine.getSellMultiplier(key);
         VMarketEngine.recordBuy(key, 100);
         require(Math.abs(before - VMarketEngine.getSellMultiplier(key)) < 0.001, "Buying cannot pump sell payouts");
+        VMarketEngine.reset(null);
+        ItemStack ironStack = new ItemStack(Items.IRON_INGOT);
+        long ironSellBefore = VCoinsPricing.getSellPrice(ironStack);
+        long ironStrSellBefore = VCoinsPricing.getSellPrice("minecraft:iron_ingot");
+        VMarketEngine.recordBuy("minecraft:iron_ingot", 5_000);
+        require(VCoinsPricing.getSellPrice(ironStack) <= ironSellBefore
+                        && VCoinsPricing.getSellPrice("minecraft:iron_ingot") <= ironStrSellBefore,
+                "VCoinsPricing.getSellPrice never rises from buying pressure");
+
+        // Buyback volume recovery only offsets prior sell pressure up to 0 and never inflates positive volume.
+        VMarketEngine.reset(null);
+        VMarketEngine.recordSell("minecraft:gold_ingot", 200);
+        VMarketEngine.recordBuybackRecovery("minecraft:gold_ingot", 10_000);
+        require(VMarketEngine.getVolumeModifier("minecraft:gold_ingot",
+                        VCoinsPricing.getBasePrice("minecraft:gold_ingot"),
+                        VMarketEngine.getEffectiveEpochSecond()) == 0.0,
+                "Buyback recovery clamps strictly at zero net volume");
+
+        // Live dynamic conversion graph prevents reversible block <-> ingot arbitrage even under extreme skewed volume.
+        VMarketEngine.reset(null);
+        VMarketEngine.recordSell("minecraft:iron_ingot", 200_000);
+        VMarketEngine.recordBuy("minecraft:iron_block", 200_000);
+        long liveIngotBuy = VCoinsPricing.getPrice("minecraft:iron_ingot");
+        long liveBlockSell = VCoinsPricing.getSellPrice("minecraft:iron_block");
+        require(liveBlockSell < 9L * liveIngotBuy,
+                "Dynamic conversion ceiling stops 9 cheap ingots -> 1 expensive block arbitrage: "
+                        + liveBlockSell + " vs " + (9L * liveIngotBuy));
+        VMarketEngine.reset(null);
+        VMarketEngine.recordSell("minecraft:iron_block", 200_000);
+        long liveBlockBuy = VCoinsPricing.getPrice("minecraft:iron_block");
+        long liveIngotSell = VCoinsPricing.getSellPrice("minecraft:iron_ingot");
+        require(9L * liveIngotSell < liveBlockBuy,
+                "Dynamic conversion ceiling stops 1 cheap block -> 9 expensive ingots arbitrage: "
+                        + (9L * liveIngotSell) + " vs " + liveBlockBuy);
+        VMarketEngine.reset(null);
+        VMarketEngine.recordBuy(key, 100);
         require(VMarketEngine.getVolumeModifier(VCoinsPricing.getMarketKey(infinity), 5000, VMarketEngine.getEffectiveEpochSecond()) == 0, "Other book volume isolated");
 
         require(VMarketEngine.getVolumeModifier("minecraft:totem_of_undying", 1000000, VMarketEngine.getEffectiveEpochSecond()) == 0, "Black-market quotes never alter volume");
@@ -453,6 +493,86 @@ public final class PricingRegressionTest {
         require(serverValue.get() > 0, "Integrated server isolated from client cache");
         VMarketEngine.clearClientSync();
         require(VMarketEngine.getVolumeModifier(key, 5000, VMarketEngine.getEffectiveEpochSecond()) == 0, "Empty client cache stays empty");
+
+        // FarmMeta surge responds to heavy player dumping instead of staying pinned at its peak.
+        long nextPeak = 50L * FarmMetaCycle.CYCLE_SECONDS + FarmMetaCycle.CYCLE_SECONDS / 2;
+        String surgingKey = null;
+        for (String candidate : VCoinsPricing.getAllPrices().keySet()) {
+            if (VCoinsPricing.getBasePrice(candidate) > 0
+                    && VCoinsPricing.getMarketTier(candidate) != VCoinsPricing.MarketTier.ABUNDANT_NATURAL
+                    && FarmMetaCycle.influence(candidate, nextPeak) == 1) {
+                surgingKey = candidate;
+                break;
+            }
+        }
+        require(surgingKey != null, "Every FarmMeta cycle selects at least one non-abundant surging item");
+        double unpressuredSurge = VMarketEngine.multiplierAt(surgingKey, nextPeak, true);
+        VMarketEngine.applyClientSync(nextPeak, java.util.Map.of(surgingKey, -200_000));
+        double dumpedSurge = VMarketEngine.multiplierAt(surgingKey, nextPeak, true);
+        VMarketEngine.clearClientSync();
+        require(unpressuredSurge > 3.5 && dumpedSurge < unpressuredSurge,
+                "Dumping into a FarmMeta surge lowers the sell multiplier: " + dumpedSurge + " < " + unpressuredSurge);
+
+        // Tiered scarcity rules (executed on a server thread because line 486 registered main as client):
+        var tierFailure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        Thread tierServer = new Thread(() -> {
+            try {
+                VMarketEngine.reset(null);
+                long now = VMarketEngine.getEffectiveEpochSecond();
+                for (String nonScarce : new String[]{"minecraft:dirt_path", "minecraft:farmland",
+                        "minecraft:pale_hanging_moss", "minecraft:red_shrub",
+                        "minecraft:chipped_anvil", "minecraft:damaged_anvil", "minecraft:filled_map"}) {
+                    require(!VCoinsPricing.isUncraftableScarce(nonScarce),
+                            "Abundant/trivial variant must not be classified as scarce uncraftable: " + nonScarce);
+                }
+
+                // 1) Abundant natural junk is tightly capped (<= +65%) even under extreme buy demand.
+                for (String abundant : new String[]{"minecraft:dirt", "minecraft:cobblestone", "minecraft:sand",
+                        "minecraft:gravel", "minecraft:oak_log", "minecraft:wheat", "minecraft:poppy", "minecraft:rotten_flesh"}) {
+                    require(VCoinsPricing.isAbundantNatural(abundant), "Expected abundant natural tier: " + abundant);
+                    VMarketEngine.recordBuy(abundant, 500_000);
+                    double mult = VMarketEngine.multiplierAt(abundant, now, false);
+                    require(mult <= VMarketEngine.ABUNDANT_MAX_MULTIPLIER + 1e-9,
+                            "Abundant natural item must stay tightly capped: " + abundant + " = " + mult);
+                }
+
+                // 2) Craftable standard items remain capped at +300% (4.0x) even under extreme buy demand.
+                for (String craftable : new String[]{"minecraft:iron_ingot", "minecraft:diamond_sword",
+                        "minecraft:beacon", "minecraft:mace", "minecraft:netherite_ingot", "minecraft:golden_apple"}) {
+                    require(VCoinsPricing.getMarketTier(craftable) == VCoinsPricing.MarketTier.STANDARD,
+                            "Expected standard craftable tier: " + craftable);
+                    VMarketEngine.recordBuy(craftable, 500_000);
+                    double mult = VMarketEngine.multiplierAt(craftable, now, false);
+                    require(mult <= VMarketEngine.STANDARD_MAX_MULTIPLIER + 1e-9,
+                            "Craftable item must remain capped at 4.0x: " + craftable + " = " + mult);
+                }
+
+                // 3) Truly uncraftable scarce items have no 300% cap and can rise thousands of % under extreme scarcity.
+                for (String scarce : new String[]{"minecraft:elytra", "minecraft:heavy_core", "minecraft:heart_of_the_sea",
+                        "minecraft:ancient_debris", "minecraft:echo_shard", "minecraft:enchanted_golden_apple",
+                        "minecraft:dragon_egg", "minecraft:wither_skeleton_skull", "minecraft:totem_of_undying"}) {
+                    require(VCoinsPricing.isUncraftableScarce(scarce), "Expected uncraftable scarce tier: " + scarce);
+                    double sellBefore = VMarketEngine.multiplierAt(scarce, now, true);
+                    VMarketEngine.recordBuy(scarce, 50_000);
+                    double buyAfter = VMarketEngine.multiplierAt(scarce, now, false);
+                    double sellAfter = VMarketEngine.multiplierAt(scarce, now, true);
+                    require(buyAfter >= 15.0, "Extreme scarcity must push uncraftable item into thousands of %: " + scarce + " = " + buyAfter);
+                    require(Math.abs(sellAfter - sellBefore) < 1e-9, "Buying scarce item still never pumps sell payouts: " + scarce);
+                    var trend = VMarketEngine.getTrend(scarce);
+                    require(trend.percentChange() >= 1400 && trend.direction() == VMarketEngine.TrendDirection.SURGING,
+                            "Hyper-surging uncraftable displays SURGING gold trend: " + scarce + " " + trend.percentChange() + "%");
+                }
+            } catch (Throwable t) {
+                tierFailure.set(t);
+            } finally {
+                VMarketEngine.reset(null);
+            }
+        }, "test-tier-scarcity-server");
+        tierServer.start();
+        tierServer.join();
+        if (tierFailure.get() != null) {
+            throw new AssertionError("Tiered scarcity checks failed", tierFailure.get());
+        }
     }
 
     private static void testEndgameAndMarketElasticity() {

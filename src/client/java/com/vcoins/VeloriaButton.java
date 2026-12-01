@@ -10,7 +10,7 @@ import net.minecraft.network.chat.Component;
 
 /** Shared themed button; retains vanilla focus, narration and activation behavior. */
 final class VeloriaButton extends Button {
-    enum Icon { DUPLICATE, VERIFY }
+    enum Icon { DUPLICATE, VERIFY, CHART }
 
     private static final String[] COPY_PIXELS = {
             "#######....", "#.....#....", "#..#######.", "#..#.....#.",
@@ -21,6 +21,11 @@ final class VeloriaButton extends Button {
             "...#####...", ".##.....##.", ".#.......#.", ".#.......#.",
             ".#.......#.", ".#.......#.", "..#.....#..", "..#.....#..",
             "...#...#...", "....#.#....", ".....#....."
+    };
+    private static final String[] CHART_PIXELS = {
+            "#..........", "#.......+++", "#........++", "#......+..+",
+            "#.....+....", "#..+.+.....", "#.+.+......", "#+.........",
+            "#..........", "###########", "..........."
     };
     private Icon icon;
     private long pressedAt;
@@ -74,11 +79,20 @@ final class VeloriaButton extends Button {
         boolean verified = VCoinsPurchaseConfirm.isConfirmationEnabled();
         int color = !active ? 0xFF777481
                 : icon == Icon.VERIFY && verified ? 0xFFA8D5B0 : 0xFFF1DFC0;
-        String[] pixels = icon == Icon.DUPLICATE ? COPY_PIXELS : SHIELD_PIXELS;
+        String[] pixels = switch (icon) {
+            case DUPLICATE -> COPY_PIXELS;
+            case VERIFY -> SHIELD_PIXELS;
+            case CHART -> CHART_PIXELS;
+        };
+        int accentColor = !active ? 0xFF777481 : 0xFF7BE8B4;
         for (int row = 0; row < pixels.length; row++) {
             for (int col = 0; col < pixels[row].length(); col++) {
-                if (pixels[row].charAt(col) == '#')
+                char c = pixels[row].charAt(col);
+                if (c == '#') {
                     g.fill(x + col, y + row, x + col + 1, y + row + 1, color);
+                } else if (c == '+') {
+                    g.fill(x + col, y + row, x + col + 1, y + row + 1, accentColor);
+                }
             }
         }
         if (icon == Icon.VERIFY) {

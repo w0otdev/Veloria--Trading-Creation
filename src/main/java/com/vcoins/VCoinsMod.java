@@ -37,6 +37,10 @@ public class VCoinsMod implements ModInitializer {
             BuiltInRegistries.MENU, Identifier.fromNamespaceAndPath(MOD_ID, "vblack_market"),
             new MenuType<>(VBlackMarketScreenHandler::new, net.minecraft.world.flag.FeatureFlags.VANILLA_SET)
     );
+    public static final MenuType<VPriceHistoryMenu> VPRICE_HISTORY_MENU = Registry.register(
+            BuiltInRegistries.MENU, Identifier.fromNamespaceAndPath(MOD_ID, "price_history"),
+            new MenuType<>(VPriceHistoryMenu::new, net.minecraft.world.flag.FeatureFlags.VANILLA_SET)
+    );
 
     @Override
     public void onInitialize() {
@@ -51,6 +55,7 @@ public class VCoinsMod implements ModInitializer {
         PayloadTypeRegistry.clientboundPlay().register(BlackMarketSyncPayload.ID, BlackMarketSyncPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(MarketSyncPayload.ID, MarketSyncPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(PriceHistoryPayload.ID, PriceHistoryPayload.CODEC);
+        PayloadTypeRegistry.clientboundPlay().register(GiftBoxEventPayload.ID, GiftBoxEventPayload.CODEC);
 
         // Hover price chart: clients pull one item's history on demand (rate-limited, off-tick).
         PayloadTypeRegistry.serverboundPlay().register(PriceHistoryRequestPayload.ID, PriceHistoryRequestPayload.CODEC);
@@ -142,6 +147,14 @@ public class VCoinsMod implements ModInitializer {
     private static void handleShopAction(VTradeScreenHandler shop, ServerPlayer player, String action, String data) {
         if ("FORTUNA".equals(action)) { VFortuna.open(player); return; }
         if ("GIFTBOX".equals(action)) { VGiftBox.showMenu(player); return; }
+        if ("PRICE_HISTORY".equals(action)) {
+            player.openMenu(new net.minecraft.world.SimpleMenuProvider(
+                    (syncId, inv, p) -> new VPriceHistoryMenu(syncId, inv),
+                    Component.translatable("vcoins.history.title")));
+            syncCoins(player);
+            VMarketEngine.syncToPlayer(player);
+            return;
+        }
         if ("SCROLL".equals(action)) {
             try {
                 shop.setScrollOffset(Integer.parseInt(data));
@@ -157,6 +170,28 @@ public class VCoinsMod implements ModInitializer {
             shop.broadcastChanges();
         } else if ("SELL_ALL".equals(action)) {
             shop.sellAll();
+        } else if ("SWIPE_SELL".equals(action)) {
+            try {
+                shop.handleSwipeSellSlot(player, Integer.parseInt(data));
+            } catch (Exception ignored) {}
+        } else if ("SELL_ONE_SLOT".equals(action)) {
+            try {
+                shop.handleSellOneFromSlot(player, Integer.parseInt(data));
+            } catch (Exception ignored) {}
+        } else if ("SELL_ONE_SHOP".equals(action)) {
+            try {
+                shop.handleSellOneMatchingShopSlot(player, Integer.parseInt(data));
+            } catch (Exception ignored) {}
+        } else if ("BUY_ONE_INV".equals(action)) {
+            try {
+                shop.handleBuyOneMatchingInventorySlot(player, Integer.parseInt(data));
+            } catch (Exception ignored) {}
+        } else if ("SELL_MATCHING_SLOT".equals(action)) {
+            try {
+                shop.handleSellMatchingSlot(player, Integer.parseInt(data));
+            } catch (Exception ignored) {}
+        } else if ("SELL_LAST_MATCHING".equals(action)) {
+            shop.handleSellLastMatching(player);
         } else if ("DUPLICATE".equals(action)) {
             try {
                 int slotIndex = Integer.parseInt(data);
@@ -169,13 +204,18 @@ public class VCoinsMod implements ModInitializer {
         PayloadTypeRegistry.serverboundPlay().register(OpenShopPayload.ID, OpenShopPayload.CODEC);
         ServerPlayNetworking.registerGlobalReceiver(OpenShopPayload.ID, (payload, context) -> {
             context.server().execute(() -> {
-                context.player().openMenu(new net.minecraft.world.SimpleMenuProvider(
-                        (syncId, inv, p) -> new VTradeScreenHandler(syncId, inv),
+                ServerPlayer p = context.player();
+                if (!p.isAlive() || p.isRemoved() || p.isCreative() || p.isSpectator()) {
+                    p.sendOverlayMessage(Component.translatable("vcoins.message.cannot_trade").withStyle(net.minecraft.ChatFormatting.RED));
+                    return;
+                }
+                p.openMenu(new net.minecraft.world.SimpleMenuProvider(
+                        (syncId, inv, pl) -> new VTradeScreenHandler(syncId, inv),
                         Component.translatable("vcoins.title")
                 ));
-                context.player().playSound(SoundEvents.CHEST_OPEN, 0.65f, 1.1f);
-                syncCoins(context.player());
-                VMarketEngine.syncToPlayer(context.player());
+                p.playSound(SoundEvents.CHEST_OPEN, 0.65f, 1.1f);
+                syncCoins(p);
+                VMarketEngine.syncToPlayer(p);
             });
         });
 
@@ -191,26 +231,36 @@ public class VCoinsMod implements ModInitializer {
         PayloadTypeRegistry.serverboundPlay().register(OpenDuplicatePayload.ID, OpenDuplicatePayload.CODEC);
         ServerPlayNetworking.registerGlobalReceiver(OpenDuplicatePayload.ID, (payload, context) -> {
             context.server().execute(() -> {
-                context.player().openMenu(new net.minecraft.world.SimpleMenuProvider(
+                ServerPlayer p = context.player();
+                if (!p.isAlive() || p.isRemoved() || p.isCreative() || p.isSpectator()) {
+                    p.sendOverlayMessage(Component.translatable("vcoins.message.cannot_trade").withStyle(net.minecraft.ChatFormatting.RED));
+                    return;
+                }
+                p.openMenu(new net.minecraft.world.SimpleMenuProvider(
                         (syncId, inv, player) -> new VDuplicateScreenHandler(syncId, inv),
                         Component.translatable("vcoins.duplicate.title")
                 ));
-                context.player().playSound(SoundEvents.ANVIL_USE, 0.4f, 1.2f);
-                syncCoins(context.player());
+                p.playSound(SoundEvents.ANVIL_USE, 0.4f, 1.2f);
+                syncCoins(p);
             });
         });
 
         PayloadTypeRegistry.serverboundPlay().register(OpenBlackMarketPayload.ID, OpenBlackMarketPayload.CODEC);
         ServerPlayNetworking.registerGlobalReceiver(OpenBlackMarketPayload.ID, (payload, context) -> {
             context.server().execute(() -> {
-                context.player().openMenu(new net.minecraft.world.SimpleMenuProvider(
+                ServerPlayer p = context.player();
+                if (!p.isAlive() || p.isRemoved() || p.isCreative() || p.isSpectator()) {
+                    p.sendOverlayMessage(Component.translatable("vcoins.message.cannot_trade").withStyle(net.minecraft.ChatFormatting.RED));
+                    return;
+                }
+                p.openMenu(new net.minecraft.world.SimpleMenuProvider(
                         (syncId, inv, player) -> new VBlackMarketScreenHandler(syncId, inv),
                         Component.translatable("vcoins.black_market.title")
                 ));
-                context.player().playSound(SoundEvents.PORTAL_TRAVEL, 0.35f, 1.8f);
-                context.player().playSound(SoundEvents.CHEST_OPEN, 0.65f, 1.2f);
-                syncCoins(context.player());
-                VBlackMarket.syncToPlayer(context.player());
+                p.playSound(SoundEvents.PORTAL_TRAVEL, 0.35f, 1.8f);
+                p.playSound(SoundEvents.CHEST_OPEN, 0.65f, 1.2f);
+                syncCoins(p);
+                VBlackMarket.syncToPlayer(p);
             });
         });
     }

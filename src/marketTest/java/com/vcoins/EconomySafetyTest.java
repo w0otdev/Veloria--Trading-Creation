@@ -43,7 +43,7 @@ public final class EconomySafetyTest {
         persistence();
         marketWorldIsolation();
         marketPayment();
-        freeRelicClaims();
+        paidRelicPurchases();
         marketRarity();
         boundMarketPricing();
         marketProvenance();
@@ -52,7 +52,72 @@ public final class EconomySafetyTest {
         vanillaItemCompatibility();
         adminStats();
         anvilNames();
+        securityRegressions();
         System.out.println("Economy safety checks passed: " + checks);
+    }
+
+    private static void securityRegressions() {
+        // 1. Black Market masked sync hides unrevealed card identity/price while preserving aura hints
+        var rng = new Random(77);
+        ItemStack hiddenDiamond = new ItemStack(Items.DIAMOND, 32);
+        ItemStack hiddenGod = VBlackMarket.generateRomanGodItem(rng, 400_000_000L);
+        ItemStack hiddenMythic = VBlackMarket.generateMythicItem(rng);
+        var cards = List.of(hiddenDiamond, hiddenGod, hiddenMythic);
+        var maskedNone = VBlackMarket.maskedViewForPlayer(cards, 0);
+        require(maskedNone.get(0).is(Items.PAPER) && maskedNone.get(0).getCount() == 1
+                && !VBlackMarket.isRomanGodItem(maskedNone.get(0)), "Unrevealed ordinary card masked as plain paper");
+        require(maskedNone.get(1).is(Items.PAPER) && VBlackMarket.isRomanGodItem(maskedNone.get(1))
+                && !VBlackMarket.isMythicItem(maskedNone.get(1))
+                && VBlackMarket.getRomanGodItemPrice(maskedNone.get(1)) == 0L,
+                "Unrevealed Legend preserves back-aura flag without leaking base item or valuation");
+        require(maskedNone.get(2).is(Items.PAPER) && VBlackMarket.isMythicItem(maskedNone.get(2))
+                && VBlackMarket.getRomanGodItemPrice(maskedNone.get(2)) == 0L,
+                "Unrevealed Mythic preserves back-aura flag without leaking base item or valuation");
+        var maskedAll = VBlackMarket.maskedViewForPlayer(cards, 0b111);
+        require(maskedAll.get(0).is(Items.DIAMOND) && maskedAll.get(0).getCount() == 32, "Revealed card sends full stack");
+        require(VBlackMarket.getRomanGodItemPrice(maskedAll.get(1)) == 400_000_000L, "Revealed Legend sends full valuation");
+
+        // 2. VBlackMarketPaidUnit caps non-gear resale at <= 75% of paid price even during surges
+        ItemStack paidBundle = new ItemStack(Items.TOTEM_OF_UNDYING);
+        long paidUnit = 100_000L;
+        CustomData.update(DataComponents.CUSTOM_DATA, paidBundle, tag -> tag.putLong("VBlackMarketPaidUnit", paidUnit));
+        require(VCoinsPricing.getSellPrice(paidBundle) <= paidUnit * 75 / 100,
+                "Black Market bundle resale capped at 75% of paid unit price");
+
+        // 3. Bound-item laundering prevention across crafting, 2x2 repair, grindstone, and combiner
+        var fortunaBlock = new ItemStack(Items.DIAMOND_BLOCK);
+        CustomData.update(DataComponents.CUSTOM_DATA, fortunaBlock, tag -> tag.putBoolean("fortuna", true));
+        var uncraftIn = net.minecraft.world.item.crafting.CraftingInput.of(1, 1, List.of(fortunaBlock));
+        ItemStack uncraftedDiamonds = VeloriaBoundItems.propagateCrafting(uncraftIn, new ItemStack(Items.DIAMOND, 9), false);
+        require(!VCoinsPricing.isTradeable(uncraftedDiamonds) && VCoinsPricing.getSellPrice(uncraftedDiamonds) == 0L,
+                "Uncrafting Fortuna block keeps output bound");
+
+        var paidMaterialIn = net.minecraft.world.item.crafting.CraftingInput.of(1, 1, List.of(paidBundle));
+        ItemStack craftedFromPaid = VeloriaBoundItems.propagateCrafting(paidMaterialIn, new ItemStack(Items.GOLD_INGOT), false);
+        require(!VCoinsPricing.isTradeable(craftedFromPaid), "Crafting Black Market discounted bundle binds output");
+
+        var repairRelicIn = net.minecraft.world.item.crafting.CraftingInput.of(2, 1, List.of(hiddenGod, new ItemStack(hiddenGod.getItem())));
+        require(VeloriaBoundItems.propagateCrafting(repairRelicIn, new ItemStack(hiddenGod.getItem()), true).isEmpty(),
+                "2x2 repair blocks destroying relics");
+        require(VeloriaBoundItems.propagateGrindstone(hiddenMythic, ItemStack.EMPTY, new ItemStack(hiddenMythic.getItem())).isEmpty(),
+                "Grindstone blocks disenchanting Mythic relics");
+
+        ItemStack boundSword = VeloriaBoundItems.bindOutput(new ItemStack(Items.DIAMOND_SWORD));
+        ItemStack groundSword = VeloriaBoundItems.propagateGrindstone(boundSword, new ItemStack(Items.DIAMOND_SWORD),
+                new ItemStack(Items.DIAMOND_SWORD));
+        require(!VCoinsPricing.isTradeable(groundSword), "Grindstone merge cannot launder bound gear");
+
+        var combinerIn = new net.minecraft.world.SimpleContainer(fortunaBlock, new ItemStack(Items.NETHERITE_INGOT));
+        var combinerOut = new net.minecraft.world.SimpleContainer(new ItemStack(Items.NETHERITE_CHESTPLATE));
+        VeloriaBoundItems.propagateCombiner(combinerIn, combinerOut);
+        require(!VCoinsPricing.isTradeable(combinerOut.getItem(0)),
+                "Anvil/Smithing combiner propagates Fortuna/VNoTrade binding");
+
+        // 4. Fortuna entry fee scales dynamically if early-gate commodities surge
+        VMarketEngine.reset(null);
+        long baseFortunaEntry = VFortuna.entryPrice(registries);
+        require(VFortuna.liveEntryPrice(registries) >= baseFortunaEntry,
+                "Live Fortuna entry fee never drops below reference entry fee");
     }
 
     private static void adminStats() {
@@ -89,7 +154,7 @@ public final class EconomySafetyTest {
         require(ItemStack.matches(stack, decoded), "Formatted anvil name survives vanilla item serialization");
     }
 
-    private static void freeRelicClaims() {
+    private static void paidRelicPurchases() {
         VBlackMarket.clearWorldState();
         UUID id = UUID.randomUUID();
         var random = new Random(123);
@@ -98,14 +163,20 @@ public final class EconomySafetyTest {
             rec.customItems = new ArrayList<>(List.of(relic));
             rec.purchasedMask = 0;
             rec.revealedMask = 0;
-            VCoinsState.setCoins(id, 0L);
-            require(VBlackMarket.getDiscountedPrice(relic, rec.day, rec.resetSequence) == 0L, "Relic quote is free");
-            require(!VBlackMarket.payForCard(id, 0), "Hidden relic cannot be claimed");
+            long price = VBlackMarket.getRomanGodItemPrice(relic);
+            require(price > 0 && VBlackMarket.getDiscountedPrice(relic, rec.day, rec.resetSequence) == price,
+                    "Relic quote equals its Black Market valuation");
+            VCoinsState.setCoins(id, price);
+            require(!VBlackMarket.payForCard(id, 0), "Hidden relic cannot be bought");
             rec.revealedMask = 1;
-            require(VBlackMarket.payForCard(id, 0), "Zero-balance player can claim revealed relic");
-            require(VCoinsState.getCoins(id) == 0L && rec.purchasedMask == 1, "Free claim recorded without charge");
-            require(!VBlackMarket.payForCard(id, 0), "Free relic cannot be claimed twice");
-            require(VCoinsPricing.getSellPrice(relic) == 0L && !VDuplicatePricing.canDuplicate(relic), "Free relic remains bound");
+            VCoinsState.setCoins(id, price - 1);
+            require(!VBlackMarket.payForCard(id, 0) && rec.purchasedMask == 0, "Insufficient balance cannot buy relic");
+            VCoinsState.setCoins(id, price);
+            require(VBlackMarket.payForCard(id, 0), "Revealed relic can be bought at valuation");
+            require(VCoinsState.getCoins(id) == 0L && rec.purchasedMask == 1, "Relic purchase charges full valuation");
+            VCoinsState.setCoins(id, price);
+            require(!VBlackMarket.payForCard(id, 0), "Relic cannot be bought twice");
+            require(VCoinsPricing.getSellPrice(relic) == 0L && !VDuplicatePricing.canDuplicate(relic), "Relic remains bound");
         }
         VBlackMarket.clearWorldState();
     }
@@ -125,6 +196,13 @@ public final class EconomySafetyTest {
         ItemStack nested = outerVisible.get(DataComponents.CONTAINER).itemCopies().findFirst().orElseThrow();
         require(nested.getOrDefault(DataComponents.CONTAINER, ItemContainerContents.EMPTY).itemCopies().findAny().isEmpty(), "Nested gift contents hidden");
         require(ItemStack.matches(outer.get(DataComponents.CONTAINER).itemCopies().findFirst().orElseThrow(), original), "Nested server contents preserved");
+        ItemStack sulfurOuter = new ItemStack(Items.SULFUR_CUBE_BUCKET);
+        sulfurOuter.set(DataComponents.SULFUR_CUBE_CONTENT,
+                net.minecraft.world.item.component.SulfurCubeContent.ofNonEmpty(box));
+        ItemStack sulfurVisible = VGiftBox.networkView(sulfurOuter);
+        ItemStack sulfurNested = sulfurVisible.get(DataComponents.SULFUR_CUBE_CONTENT).absorbedBlockItemStack().create();
+        require(sulfurNested.getOrDefault(DataComponents.CONTAINER, ItemContainerContents.EMPTY).itemCopies().findAny().isEmpty(),
+                "Sulfur-cube nested gift contents hidden");
         var slot = new net.minecraft.network.protocol.game.ClientboundContainerSetSlotPacket(0, 1, 4, box);
         var local = (net.minecraft.network.protocol.game.ClientboundContainerSetSlotPacket) GiftBoxPackets.hideContents(slot);
         require(ItemStack.matches(local.getItem(), visible), "Singleplayer direct slot packet sanitized");
@@ -206,6 +284,22 @@ public final class EconomySafetyTest {
         ItemStack opaque = new ItemStack(Items.COD_BUCKET);
         opaque.set(DataComponents.BUCKET_ENTITY_DATA, CustomData.of(new CompoundTag()));
         require(!VDuplicatePricing.canDuplicate(opaque), "Opaque entity payload rejected");
+        ItemStack emptyPot = new ItemStack(Items.DECORATED_POT);
+        require(VDuplicatePricing.canDuplicate(emptyPot), "Plain decorated pot allowed");
+        ItemStack sherdPot = new ItemStack(Items.DECORATED_POT);
+        sherdPot.set(DataComponents.POT_DECORATIONS, new net.minecraft.world.level.block.entity.PotDecorations(
+                java.util.Optional.of(new net.minecraft.world.item.ItemStackTemplate(Items.ANGLER_POTTERY_SHERD)),
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty()));
+        require(!VDuplicatePricing.canDuplicate(sherdPot), "Sherd-decorated pot rejected");
+        ItemStack sulfurHolder = new ItemStack(Items.SULFUR_CUBE_BUCKET);
+        sulfurHolder.set(DataComponents.SULFUR_CUBE_CONTENT,
+                net.minecraft.world.item.component.SulfurCubeContent.ofNonEmpty(new ItemStack(Items.NETHERITE_BLOCK)));
+        require(!VDuplicatePricing.canDuplicate(sulfurHolder), "Sulfur cube content payload rejected");
+        ItemStack stew = new ItemStack(Items.MUSHROOM_STEW);
+        require(VDuplicatePricing.canDuplicate(stew), "Innate use-remainder item allowed");
+        stew.set(DataComponents.USE_REMAINDER, new net.minecraft.world.item.component.UseRemainder(
+                new net.minecraft.world.item.ItemStackTemplate(Items.NETHERITE_BLOCK)));
+        require(!VDuplicatePricing.canDuplicate(stew), "Custom use-remainder payload rejected");
         var run = new FortunaRun();
         var bound = VFortuna.reward(run, 3, registries);
         box.set(DataComponents.CONTAINER, ItemContainerContents.fromItems(List.of(bound)));
@@ -216,22 +310,34 @@ public final class EconomySafetyTest {
 
     private static void enchanting() {
         VMarketEngine.reset(null);
+        long plainPickRef = VCoinsPricing.getReferencePrice(new ItemStack(Items.DIAMOND_PICKAXE));
         for (var enchantment : registries.lookupOrThrow(Registries.ENCHANTMENT).listElements().toList()) {
             for (int level = 1; level <= enchantment.value().getMaxLevel(); level++) {
                 ItemStack book = new ItemStack(Items.ENCHANTED_BOOK);
                 book.enchant(enchantment, level);
-                require(VCoinsPricing.getSellPrice(book) == VCoinsPricing.getPrice(book) * 75 / 100,
-                        "Book resale includes enchantment " + enchantment.getRegisteredName());
+                long bookBuy = VCoinsPricing.getPrice(book);
+                long bookSell = VCoinsPricing.getSellPrice(book);
+                require(bookSell == Math.max(1L, bookBuy * VCoinsPricing.ENCHANTMENT_SELL_PERCENT / 100),
+                        "Book resale uses reduced anti-farm rate " + enchantment.getRegisteredName());
+                require(bookSell < bookBuy, "Book spread prevents buy-sell loop");
 
                 ItemStack gear = new ItemStack(Items.DIAMOND_PICKAXE);
                 gear.enchant(enchantment, level);
-                require(VCoinsPricing.getSellPrice(gear) == VCoinsPricing.getPrice(gear) * 75 / 100,
-                        "Equipment resale is 75 percent including upgrades");
+                long gearBuy = VCoinsPricing.getPrice(gear);
+                long gearSell = VCoinsPricing.getSellPrice(gear);
+                double mult = VMarketEngine.getSellMultiplier(VCoinsPricing.getSellMarketKey(gear));
+                long expectedBaseSell = VCoinsPricing.getSellPrice(new ItemStack(Items.DIAMOND_PICKAXE));
+                long enchantRef = VCoinsPricing.getReferencePrice(gear) - plainPickRef;
+                long expectedEnchantSell = Math.max(1L, Math.round(enchantRef * mult)) * VCoinsPricing.ENCHANTMENT_SELL_PERCENT / 100;
+                require(gearSell == expectedBaseSell + expectedEnchantSell,
+                        "Equipment resale pays capped plain base + 1% enchantment: " + enchantment.getRegisteredName());
+                require(gearSell < gearBuy, "Enchanted equipment preserves spread");
                 require(VCoinsPricing.getSellMarketKey(gear).equals(VCoinsPricing.getMarketKey(gear)),
                         "Buy and sell use the same market");
             }
         }
-        require(VCoinsPricing.getSellPrice("minecraft:enchanted_book") == VCoinsPricing.getPrice("minecraft:enchanted_book") * 75 / 100,
+        require(VCoinsPricing.getSellPrice("minecraft:enchanted_book")
+                        == VCoinsPricing.getSellPrice(new ItemStack(Items.ENCHANTED_BOOK)),
                 "String and stack resale paths agree");
     }
 
@@ -336,6 +442,21 @@ public final class EconomySafetyTest {
         VCoinsState.setCoins(id, VGiftBox.PRICES[4]);
         require(VGiftBox.purchaseBox(id, 4, false, registries).isEmpty() && VCoinsState.getCoins(id) == VGiftBox.PRICES[4], "Full inventory does not charge coins");
         require(VGiftBox.consumeBox(new ItemStack(Items.SHULKER_BOX)).isEmpty(), "Ordinary Shulker is untouched");
+        var eventBuf = new net.minecraft.network.RegistryFriendlyByteBuf(
+                io.netty.buffer.Unpooled.buffer(),
+                net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY));
+        var openEvent = GiftBoxEventPayload.opened(4, 3,
+                List.of(new ItemStack(Items.NETHERITE_INGOT, 2), new ItemStack(Items.DIAMOND, 16)), 25_000_000L);
+        GiftBoxEventPayload.CODEC.encode(eventBuf, openEvent);
+        var decodedOpen = GiftBoxEventPayload.CODEC.decode(eventBuf);
+        require(decodedOpen.opened() && decodedOpen.tier() == 4 && decodedOpen.quality() == 3
+                        && decodedOpen.rewards().size() == 2 && decodedOpen.totalValue() == 25_000_000L,
+                "GiftBoxEventPayload open event round-trips");
+        var buyEvent = GiftBoxEventPayload.purchased(2);
+        GiftBoxEventPayload.CODEC.encode(eventBuf, buyEvent);
+        var decodedBuy = GiftBoxEventPayload.CODEC.decode(eventBuf);
+        require(!decodedBuy.opened() && decodedBuy.tier() == 2 && decodedBuy.rewards().isEmpty(),
+                "GiftBoxEventPayload purchase event round-trips");
         ItemStack giftSample = new ItemStack(Items.DIAMOND_SWORD);
         CustomData.update(DataComponents.CUSTOM_DATA, giftSample, tag -> {
             tag.putString("VGiftRewardId", UUID.randomUUID().toString());

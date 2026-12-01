@@ -200,10 +200,11 @@ public final class MarketEngineOptimizationTest {
                         long base = VCoinsPricing.getBasePrice(key);
                         double volMod = VMarketEngine.getVolumeModifier(key, base, epoch);
                         double mult = VMarketEngine.multiplierAt(key, epoch, false);
+                        double keyMax = VMarketEngine.maxMultiplierFor(key);
                         require(Double.isFinite(mult)
                                         && mult >= VMarketEngine.MIN_MULTIPLIER
-                                        && mult <= VMarketEngine.MAX_MULTIPLIER,
-                                "Multiplier stays finite and within bounds for " + key + ": " + mult);
+                                        && mult <= keyMax,
+                                "Multiplier stays finite and within tier bounds for " + key + ": " + mult + " (max " + keyMax + ")");
                         if (volMod < minVolMod[i]) minVolMod[i] = volMod;
                         if (volMod > maxVolMod[i]) maxVolMod[i] = volMod;
                     }

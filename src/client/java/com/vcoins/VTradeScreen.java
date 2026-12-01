@@ -37,6 +37,12 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
     private static final int PLAYER_HOTBAR_Y = VTradeScreenHandler.PLAYER_HOTBAR_Y;
     private static final int SLOT_SPACING = 18;
     private static final int SLOT_SIZE = 16;
+    private static final long HOLD_BUY_DELAY_MS = 380L;
+    private static final long HOLD_BUY_INTERVAL_MS = 110L;
+    private static final long DOUBLE_CLICK_MS = 340L;
+    private static final long WHEEL_TRADE_COOLDOWN_MS = 45L;
+    private static final int MOUSE_BUTTON_BACK = 3;
+    private static final int MOUSE_BUTTON_FORWARD = 4;
 
     private static final ShopCategory[] TABS = {
             ShopCategory.ALL,
@@ -72,6 +78,22 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
     private Button verifyToggleButton;
     private Button blackMarketTabButton;
     private Button duplicateTabButton;
+    private Button priceHistoryButton;
+    private ItemStack lastHoveredTradeable = ItemStack.EMPTY;
+
+    // Mouse gesture state
+    private boolean swipeSelling = false;
+    private final java.util.Set<Integer> swipeSoldSlots = new java.util.HashSet<>();
+    private final java.util.Map<Integer, Long> swipeFlashUntil = new java.util.HashMap<>();
+    private int lastShiftClickSlot = -1;
+    private long lastShiftClickMs = 0L;
+    private int holdBuySlot = -1;
+    private boolean holdBuyStack = false;
+    private long holdBuyStartMs = 0L;
+    private long holdBuyLastRepeatMs = 0L;
+    private long lastWheelTradeMs = 0L;
+    private double lastMouseX = -1.0;
+    private double lastMouseY = -1.0;
 
     public VTradeScreen(VTradeScreenHandler handler, Inventory inventory, Component title) {
         super(handler, inventory, title, 236, 250);
@@ -154,6 +176,20 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
                 .tooltip(net.minecraft.client.gui.components.Tooltip.create(Component.translatable("vcoins.duplicate.open")))
                 .build());
 
+        this.priceHistoryButton = this.addRenderableWidget(VeloriaButton.create(
+                Component.translatable("vcoins.history.open"),
+                button -> {
+                    if (this.minecraft != null) {
+                        this.minecraft.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK.value(), 1.0f));
+                    }
+                    VPriceHistoryScreen.setInitialItem(this.lastHoveredTradeable);
+                    ClientPlayNetworking.send(new ShopActionPayload("PRICE_HISTORY", ""));
+                })
+                .bounds(this.leftPos + 198, this.topPos + PLAYER_INVENTORY_Y + 46, 18, 18)
+                .icon(VeloriaButton.Icon.CHART)
+                .tooltip(net.minecraft.client.gui.components.Tooltip.create(Component.translatable("vcoins.history.open_tooltip")))
+                .build());
+
         this.setInitialFocus(this.searchBox);
     }
 
@@ -165,9 +201,55 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
     }
 
     @Override
+    public void removed() {
+        this.holdBuySlot = -1;
+        this.swipeSelling = false;
+        this.swipeSoldSlots.clear();
+        super.removed();
+    }
+
+    @Override
     protected void containerTick() {
         super.containerTick();
         syncScrollStateFromMenu();
+        tickHoldBuy();
+    }
+
+    private void tickHoldBuy() {
+        if (this.holdBuySlot < 0) return;
+        if (this.selectedCategory == ShopCategory.BUYBACK
+                || !this.menu.getCarried().isEmpty()
+                || getShopSlotAt(this.lastMouseX, this.lastMouseY) != this.holdBuySlot) {
+            this.holdBuySlot = -1;
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - this.holdBuyStartMs < HOLD_BUY_DELAY_MS
+                || now - this.holdBuyLastRepeatMs < HOLD_BUY_INTERVAL_MS) {
+            return;
+        }
+        Slot slot = this.menu.slots.get(this.holdBuySlot);
+        if (slot == null || !slot.hasItem()) {
+            this.holdBuySlot = -1;
+            return;
+        }
+        ItemStack stack = slot.getItem();
+        long unitPrice = VCoinsPricing.getPrice(stack);
+        int amount = this.holdBuyStack ? stack.getMaxStackSize() : 1;
+        long totalCost = safeMultiply(unitPrice, amount);
+        long balance = (this.minecraft != null && this.minecraft.player != null)
+                ? VCoinsState.getClientCoins(this.minecraft.player.getUUID()) : 0L;
+        if (unitPrice <= 0L || balance < totalCost) {
+            this.holdBuySlot = -1;
+            return;
+        }
+        if (purchaseConfirm.checkOrArm(this.holdBuySlot, this.holdBuyStack, stack, totalCost, this.minecraft)) {
+            ClientPlayNetworking.send(new ShopTransactionPayload(this.holdBuySlot, this.holdBuyStack));
+            this.holdBuyLastRepeatMs = now;
+        } else {
+            // Waiting for >100k confirmation; pause auto-repeat until confirmed.
+            this.holdBuySlot = -1;
+        }
     }
 
     private void syncScrollStateFromMenu() {
@@ -246,6 +328,9 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
 
     @Override
     public void extractBackground(GuiGraphicsExtractor extractor, int mouseX, int mouseY, float delta) {
+        this.lastMouseX = mouseX;
+        this.lastMouseY = mouseY;
+        tickHoldBuy();
         super.extractBackground(extractor, mouseX, mouseY, delta);
         merchantPreview.drawBehindMenu(extractor, this.leftPos, this.topPos, this.height, mouseX, mouseY);
         drawPanel(extractor);
@@ -298,6 +383,20 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
         }
         if (slot.index < VTradeScreenHandler.SHOP_SLOT_COUNT && slot.hasItem() && purchaseConfirm.isSlotPending(slot.index)) {
             purchaseConfirm.renderSlotWarningPulse(extractor, slot.x - 1, slot.y - 1, 18);
+        }
+        if (slot.index == this.holdBuySlot && System.currentTimeMillis() - this.holdBuyStartMs >= 160L) {
+            InventoryTextures.frame(extractor, slot.x - 1, slot.y - 1, 18, 18, 0xFFFFD36B);
+        }
+        Long flashUntil = this.swipeFlashUntil.get(slot.index);
+        if (flashUntil != null) {
+            long remaining = flashUntil - System.currentTimeMillis();
+            if (remaining > 0L) {
+                int alpha = (int) Math.clamp((remaining / 240.0) * 140.0, 20.0, 140.0);
+                extractor.fill(slot.x, slot.y, slot.x + 16, slot.y + 16, (alpha << 24) | 0x55E07A);
+                InventoryTextures.frame(extractor, slot.x - 1, slot.y - 1, 18, 18, 0xCC55E07A);
+            } else {
+                this.swipeFlashUntil.remove(slot.index);
+            }
         }
     }
 
@@ -402,12 +501,17 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
                 if (stack.getMaxStackSize() > 1 && selectedCategory != ShopCategory.BUYBACK) {
                     tooltip.add(Component.translatable("vcoins.tooltip.buy_right_stack").withStyle(ChatFormatting.DARK_GRAY));
                 }
+                if (selectedCategory != ShopCategory.BUYBACK) {
+                    tooltip.add(Component.translatable("vcoins.tooltip.gesture_shop").withStyle(ChatFormatting.DARK_GRAY));
+                }
             }
 
             if (purchaseConfirm.isSlotPending(slot.index)) {
                 tooltip.add(Component.empty());
                 tooltip.add(Component.translatable("vcoins.verify.click_confirm").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD));
             }
+        } else if (VCoinsPricing.getSellPrice(stack) > 0) {
+            tooltip.add(Component.translatable("vcoins.tooltip.gesture_inv").withStyle(ChatFormatting.DARK_GRAY));
         }
 
         extractor.setTooltipForNextFrame(this.font, tooltip, withPriceChart(slot, stack), mouseX, mouseY,
@@ -425,6 +529,7 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
         if (shopSlot && selectedCategory == ShopCategory.BUYBACK) return image;
         long reference = VCoinsPricing.getReferencePrice(stack);
         if (reference <= 0L) return image;
+        this.lastHoveredTradeable = stack.copyWithCount(1);
         String key = VCoinsPricing.getMarketKey(stack);
         boolean longRange = this.minecraft != null && this.minecraft.hasControlDown();
         return java.util.Optional.of(new PriceChartTooltip(PriceHistoryClient.poll(key), reference,
@@ -435,6 +540,47 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
     public boolean mouseClicked(net.minecraft.client.input.MouseButtonEvent click, boolean doubled) {
         double mouseX = click.x();
         double mouseY = click.y();
+        this.lastMouseX = mouseX;
+        this.lastMouseY = mouseY;
+
+        // Right-click search box: instant clear & focus
+        if (click.button() == InputConstants.MOUSE_BUTTON_RIGHT
+                && this.searchBox != null && this.searchBox.isMouseOver(mouseX, mouseY)) {
+            if (!this.searchBox.getValue().isEmpty()) {
+                this.searchBox.setValue("");
+            }
+            this.setFocused(this.searchBox);
+            if (this.minecraft != null) {
+                this.minecraft.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK.value(), 1.15f));
+            }
+            return true;
+        }
+
+        // Mouse side buttons (Back / Forward): cycle category tabs
+        if (click.button() == MOUSE_BUTTON_BACK) {
+            clearSearchFocus();
+            cycleCategory(-1);
+            return true;
+        }
+        if (click.button() == MOUSE_BUTTON_FORWARD) {
+            clearSearchFocus();
+            cycleCategory(1);
+            return true;
+        }
+
+        // Middle-click any tradeable item: jump straight to its Price History chart (never transacts)
+        if (click.button() == InputConstants.MOUSE_BUTTON_MIDDLE) {
+            int targetSlot = getShopSlotAt(mouseX, mouseY);
+            if (targetSlot < 0) targetSlot = getPlayerSlotAt(mouseX, mouseY);
+            if (targetSlot >= 0 && targetSlot < this.menu.slots.size()) {
+                Slot slot = this.menu.slots.get(targetSlot);
+                if (slot != null && slot.hasItem() && VCoinsPricing.getReferencePrice(slot.getItem()) > 0L) {
+                    clearSearchFocus();
+                    openPriceHistoryFor(slot.getItem());
+                    return true;
+                }
+            }
+        }
 
         if (click.button() == InputConstants.MOUSE_BUTTON_LEFT) {
             for (int index = 0; index < TABS.length; index++) {
@@ -466,6 +612,10 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
             clearSearchFocus();
             if (click.button() == InputConstants.MOUSE_BUTTON_LEFT
                     || click.button() == InputConstants.MOUSE_BUTTON_RIGHT) {
+                if (!this.menu.getCarried().isEmpty()) {
+                    ClientPlayNetworking.send(new ShopTransactionPayload(shopSlot, false));
+                    return true;
+                }
                 boolean buyStack = click.button() == InputConstants.MOUSE_BUTTON_RIGHT || click.hasShiftDown();
                 Slot slot = this.menu.slots.get(shopSlot);
                 if (slot != null && slot.hasItem()) {
@@ -478,10 +628,53 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
 
                     if (purchaseConfirm.checkOrArm(shopSlot, buyStack, stack, totalCost, this.minecraft)) {
                         ClientPlayNetworking.send(new ShopTransactionPayload(shopSlot, buyStack));
+                        if (this.selectedCategory != ShopCategory.BUYBACK) {
+                            long now = System.currentTimeMillis();
+                            this.holdBuySlot = shopSlot;
+                            this.holdBuyStack = buyStack;
+                            this.holdBuyStartMs = now;
+                            this.holdBuyLastRepeatMs = now;
+                        }
                     }
                 }
             }
             return true;
+        }
+
+        // Player inventory gestures: Ctrl+Shift+Click or Shift+Double-Click sells all matching stacks;
+        // Shift+Left-Drag swipe-sells across unprotected slots.
+        int playerSlot = getPlayerSlotAt(mouseX, mouseY);
+        if (playerSlot >= VTradeScreenHandler.SHOP_SLOT_COUNT
+                && click.button() == InputConstants.MOUSE_BUTTON_LEFT
+                && click.hasShiftDown()
+                && this.menu.getCarried().isEmpty()) {
+            clearSearchFocus();
+            long now = System.currentTimeMillis();
+            if (click.hasControlDown()) {
+                Slot slot = this.menu.slots.get(playerSlot);
+                if (slot != null && slot.hasItem()) {
+                    this.swipeFlashUntil.put(playerSlot, now + 240L);
+                    ClientPlayNetworking.send(new ShopActionPayload("SELL_MATCHING_SLOT", Integer.toString(playerSlot)));
+                }
+                this.lastShiftClickSlot = -1;
+                return true;
+            }
+            if (playerSlot == this.lastShiftClickSlot && now - this.lastShiftClickMs <= DOUBLE_CLICK_MS) {
+                this.lastShiftClickSlot = -1;
+                this.swipeFlashUntil.put(playerSlot, now + 240L);
+                ClientPlayNetworking.send(new ShopActionPayload("SELL_LAST_MATCHING", ""));
+                return true;
+            }
+            this.lastShiftClickSlot = playerSlot;
+            this.lastShiftClickMs = now;
+            this.swipeSelling = true;
+            this.swipeSoldSlots.clear();
+            this.swipeSoldSlots.add(playerSlot);
+            Slot clickedSlot = this.menu.slots.get(playerSlot);
+            if (clickedSlot != null && clickedSlot.hasItem() && VCoinsPricing.getSellPrice(clickedSlot.getItem()) > 0) {
+                this.swipeFlashUntil.put(playerSlot, now + 240L);
+            }
+            return super.mouseClicked(click, doubled);
         }
 
         return super.mouseClicked(click, doubled);
@@ -489,6 +682,8 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
 
     @Override
     public boolean mouseDragged(net.minecraft.client.input.MouseButtonEvent click, double deltaX, double deltaY) {
+        this.lastMouseX = click.x();
+        this.lastMouseY = click.y();
         if (this.scrolling) {
             syncScrollStateFromMenu();
             if (this.pendingViewSyncs > 0 || this.menu.getMaxRows() <= 0) {
@@ -498,11 +693,44 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
             updateScrollFromMouse(click.y());
             return true;
         }
+        if (this.swipeSelling && click.button() == InputConstants.MOUSE_BUTTON_LEFT) {
+            if (!click.hasShiftDown()) {
+                this.swipeSelling = false;
+                this.swipeSoldSlots.clear();
+                return true;
+            }
+            int playerSlot = getPlayerSlotAt(click.x(), click.y());
+            if (playerSlot >= VTradeScreenHandler.SHOP_SLOT_COUNT && this.swipeSoldSlots.add(playerSlot)) {
+                Slot slot = this.menu.slots.get(playerSlot);
+                if (slot != null && slot.hasItem()
+                        && !VTradeScreenHandler.isProtectedFromBulkSell(slot.getItem())
+                        && VCoinsPricing.getSellPrice(slot.getItem()) > 0) {
+                    this.swipeFlashUntil.put(playerSlot, System.currentTimeMillis() + 240L);
+                    ClientPlayNetworking.send(new ShopActionPayload("SWIPE_SELL", Integer.toString(playerSlot)));
+                }
+            }
+            return true;
+        }
+        if (this.holdBuySlot >= 0) {
+            if (getShopSlotAt(click.x(), click.y()) != this.holdBuySlot) {
+                this.holdBuySlot = -1;
+            }
+            return true;
+        }
         return super.mouseDragged(click, deltaX, deltaY);
     }
 
     @Override
     public boolean mouseReleased(net.minecraft.client.input.MouseButtonEvent click) {
+        if (this.holdBuySlot >= 0 && (click.button() == InputConstants.MOUSE_BUTTON_LEFT
+                || click.button() == InputConstants.MOUSE_BUTTON_RIGHT)) {
+            this.holdBuySlot = -1;
+        }
+        if (click.button() == InputConstants.MOUSE_BUTTON_LEFT && this.swipeSelling) {
+            this.swipeSelling = false;
+            this.swipeSoldSlots.clear();
+            return true;
+        }
         if (click.button() == InputConstants.MOUSE_BUTTON_LEFT && this.scrolling) {
             this.scrolling = false;
             return true;
@@ -512,18 +740,113 @@ public class VTradeScreen extends VeloriaContainerScreen<VTradeScreenHandler> {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
+        if (verticalAmount == 0.0) {
+            return super.mouseScrolled(mouseX, mouseY, horizontalAmount, verticalAmount);
+        }
+
+        // Scroll over category tab bar: cycle tabs
+        for (int index = 0; index < TABS.length; index++) {
+            if (getTabBounds(index).contains(mouseX, mouseY)) {
+                clearSearchFocus();
+                cycleCategory(verticalAmount > 0.0 ? -1 : 1);
+                return true;
+            }
+        }
+
+        // Alt + Scroll over a shop or inventory item: fine-grained +1 Buy (up) / -1 Sell (down)
+        boolean altDown = this.minecraft != null && this.minecraft.hasAltDown();
+        if (altDown && this.menu.getCarried().isEmpty()) {
+            long now = System.currentTimeMillis();
+            if (now - this.lastWheelTradeMs < WHEEL_TRADE_COOLDOWN_MS) {
+                return true;
+            }
+            int shopSlot = getShopSlotAt(mouseX, mouseY);
+            if (shopSlot >= 0 && this.selectedCategory != ShopCategory.BUYBACK) {
+                Slot slot = this.menu.slots.get(shopSlot);
+                if (slot != null && slot.hasItem()) {
+                    this.lastWheelTradeMs = now;
+                    clearSearchFocus();
+                    if (verticalAmount > 0.0) {
+                        ItemStack stack = slot.getItem();
+                        long unitPrice = VCoinsPricing.getPrice(stack);
+                        if (unitPrice > 0L && purchaseConfirm.checkOrArm(shopSlot, false, stack, unitPrice, this.minecraft)) {
+                            ClientPlayNetworking.send(new ShopTransactionPayload(shopSlot, false));
+                        }
+                    } else {
+                        ClientPlayNetworking.send(new ShopActionPayload("SELL_ONE_SHOP", Integer.toString(shopSlot)));
+                    }
+                    return true;
+                }
+            }
+            int playerSlot = getPlayerSlotAt(mouseX, mouseY);
+            if (playerSlot >= VTradeScreenHandler.SHOP_SLOT_COUNT) {
+                Slot slot = this.menu.slots.get(playerSlot);
+                if (slot != null && slot.hasItem()) {
+                    this.lastWheelTradeMs = now;
+                    clearSearchFocus();
+                    if (verticalAmount > 0.0) {
+                        ItemStack stack = slot.getItem();
+                        if (stack.getComponentsPatch().isEmpty() && VCoinsPricing.isTradeable(stack.getItem())) {
+                            long unitPrice = VCoinsPricing.getPrice(new ItemStack(stack.getItem()));
+                            if (unitPrice > 0L && purchaseConfirm.checkOrArm(playerSlot, false, stack, unitPrice, this.minecraft)) {
+                                ClientPlayNetworking.send(new ShopActionPayload("BUY_ONE_INV", Integer.toString(playerSlot)));
+                            }
+                        }
+                    } else if (VCoinsPricing.getSellPrice(slot.getItem()) > 0L) {
+                        this.swipeFlashUntil.put(playerSlot, now + 180L);
+                        ClientPlayNetworking.send(new ShopActionPayload("SELL_ONE_SLOT", Integer.toString(playerSlot)));
+                    }
+                    return true;
+                }
+            }
+        }
+
         syncScrollStateFromMenu();
         if (this.pendingViewSyncs > 0) {
             return true;
         }
         int maxRows = this.menu.getMaxRows();
-        if (maxRows > 0 && verticalAmount != 0.0) {
+        if (maxRows > 0) {
+            boolean shiftDown = this.minecraft != null && this.minecraft.hasShiftDown();
+            int step = shiftDown ? VTradeScreenHandler.SHOP_ROWS : 1;
             int currentOffset = Math.round(this.scrollPosition * maxRows);
-            int nextOffset = Math.max(0, Math.min(maxRows, currentOffset - (int) Math.signum(verticalAmount)));
+            int nextOffset = Math.max(0, Math.min(maxRows, currentOffset - (int) Math.signum(verticalAmount) * step));
             setScrollOffset(nextOffset, maxRows);
             return true;
         }
         return super.mouseScrolled(mouseX, mouseY, horizontalAmount, verticalAmount);
+    }
+
+    private void cycleCategory(int delta) {
+        int current = 0;
+        for (int i = 0; i < TABS.length; i++) {
+            if (TABS[i] == this.selectedCategory) {
+                current = i;
+                break;
+            }
+        }
+        int next = Math.floorMod(current + delta, TABS.length);
+        selectCategory(TABS[next]);
+    }
+
+    private void openPriceHistoryFor(ItemStack stack) {
+        if (this.minecraft != null) {
+            this.minecraft.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK.value(), 1.1f));
+        }
+        VPriceHistoryScreen.setInitialItem(stack);
+        ClientPlayNetworking.send(new ShopActionPayload("PRICE_HISTORY", ""));
+    }
+
+    private int getPlayerSlotAt(double mouseX, double mouseY) {
+        for (int i = VTradeScreenHandler.SHOP_SLOT_COUNT; i < this.menu.slots.size(); i++) {
+            Slot slot = this.menu.slots.get(i);
+            int sx = this.leftPos + slot.x;
+            int sy = this.topPos + slot.y;
+            if (mouseX >= sx - 1 && mouseX < sx + SLOT_SIZE + 1 && mouseY >= sy - 1 && mouseY < sy + SLOT_SIZE + 1) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private void updateScrollFromMouse(double mouseY) {

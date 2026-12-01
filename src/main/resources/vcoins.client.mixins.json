@@ -7,7 +7,8 @@
     "VeloriaMerchantRendererMixin",
     "VeloriaDispatcherMixin",
     "VeloriaAnvilInputMixin",
-    "VeloriaAnvilScreenMixin"
+    "VeloriaAnvilScreenMixin",
+    "VeloriaGiftSlotMixin"
   ],
   "injectors": {
     "defaultRequire": 1

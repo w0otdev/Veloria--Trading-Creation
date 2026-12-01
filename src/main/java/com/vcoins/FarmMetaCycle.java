@@ -10,7 +10,23 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class FarmMetaCycle {
     public static final long CYCLE_SECONDS = 10L * 86_400L;
     public static final double MIN_MULTIPLIER = 0.05;
-    public static final double MAX_MULTIPLIER = 4.0;
+    /** Tight upside ceiling (+65%) for abundant natural terrain, plants, crops, and common junk. */
+    public static final double ABUNDANT_MAX_MULTIPLIER = 1.65;
+    /** Classic +300% ceiling retained for craftable and standard commodities. */
+    public static final double STANDARD_MAX_MULTIPLIER = 4.0;
+    /** Ten-day FarmMeta scarcity target (+1,300%) for scarce uncraftable items. */
+    public static final double SCARCE_META_SURGE_MULTIPLIER = 14.0;
+    /** Overflow-safety ceiling (+9,900%) for uncapped scarce uncraftable items. */
+    public static final double SCARCE_MAX_MULTIPLIER = 100.0;
+    public static final double MAX_MULTIPLIER = SCARCE_MAX_MULTIPLIER;
+
+    public static double maxMultiplierFor(VCoinsPricing.MarketTier tier) {
+        return switch (tier) {
+            case ABUNDANT_NATURAL -> ABUNDANT_MAX_MULTIPLIER;
+            case STANDARD -> STANDARD_MAX_MULTIPLIER;
+            case UNCRAFTABLE_SCARCE -> SCARCE_MAX_MULTIPLIER;
+        };
+    }
 
     // Tokens match complete underscore-delimited words/sequences, never namespace or enchantments.
     private record Family(String name, String[] primary, String[] related) {}
@@ -108,14 +124,24 @@ public final class FarmMetaCycle {
     }
 
     public static double apply(String key, long epochSecond, double baseline) {
+        return apply(key, epochSecond, baseline, VCoinsPricing.getMarketTier(key));
+    }
+
+    public static double apply(String key, long epochSecond, double baseline, VCoinsPricing.MarketTier tier) {
+        double tierMax = maxMultiplierFor(tier);
+        double surgeCeiling = switch (tier) {
+            case ABUNDANT_NATURAL -> 1.60;
+            case STANDARD -> STANDARD_MAX_MULTIPLIER;
+            case UNCRAFTABLE_SCARCE -> SCARCE_META_SURGE_MULTIPLIER;
+        };
         long hash = Integer.toUnsignedLong(key.hashCode());
         // Short waves keep every quoted item moving, even on the old multi-day plateaus.
         long period = 113L + hash % 307L;
         double phase = Math.floorMod(epochSecond + hash, period) / (double) period * Math.PI * 2;
         double pulse = (1 + Math.sin(phase)) / 2;
-        double bounded = Math.clamp(baseline, MIN_MULTIPLIER, MAX_MULTIPLIER);
+        double bounded = Math.clamp(baseline, MIN_MULTIPLIER, tierMax);
         double ordinary = Math.clamp(bounded * (0.96 + 0.02 * pulse) + 0.02 * pulse,
-                MIN_MULTIPLIER, MAX_MULTIPLIER);
+                MIN_MULTIPLIER, tierMax);
         double influence = influence(key, epochSecond);
         if (influence == 0.0) return ordinary; // most items: no family meta this cycle
         double progress = Math.floorMod(epochSecond, CYCLE_SECONDS) / (double) CYCLE_SECONDS;
@@ -123,9 +149,20 @@ public final class FarmMetaCycle {
         double sine = Math.sin(Math.PI * progress);
         double envelope = sine * sine;
         double strength = Math.abs(influence) * envelope;
-        // At the apex, short waves approach the 4x/0.05x limits without a flat plateau.
-        double target = influence < 0 ? MIN_MULTIPLIER + 0.01 * pulse
-                : MAX_MULTIPLIER - 0.08 * pulse;
-        return Math.clamp(ordinary + (target - ordinary) * strength, MIN_MULTIPLIER, MAX_MULTIPLIER);
+        double target;
+        if (influence < 0) {
+            target = MIN_MULTIPLIER + 0.01 * pulse;
+        } else if (tier == VCoinsPricing.MarketTier.UNCRAFTABLE_SCARCE && ordinary > surgeCeiling) {
+            // Already experiencing an extreme scarcity wave: amplify instead of pulling down.
+            target = Math.min(tierMax, ordinary * 1.40 - 0.15 * pulse);
+        } else {
+            double wobble = switch (tier) {
+                case ABUNDANT_NATURAL -> 0.03;
+                case STANDARD -> 0.08;
+                case UNCRAFTABLE_SCARCE -> 0.25;
+            };
+            target = surgeCeiling - wobble * pulse;
+        }
+        return Math.clamp(ordinary + (target - ordinary) * strength, MIN_MULTIPLIER, tierMax);
     }
 }

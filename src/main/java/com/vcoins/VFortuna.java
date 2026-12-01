@@ -25,7 +25,7 @@ public final class VFortuna {
      * Reward table priced from the market reference price (VCoinsPricing), entry fee 200k.
      * Every tier's three variants are worth roughly the same, and each tier is worth more
      * than the previous one:
-     *   tier 0 ~140k · tier 1 ~180k · tier 2 ~290k · tier 3 ~580k · tier 4 ~2.1M · tier 5 ~30M
+     *   tier 0 ~140k · tier 1 ~190k · tier 2 ~300k · tier 3 ~555k · tier 4 ~2.1M · tier 5 ~28M
      * With the advertised odds an optimal player gets back ~85-95% of the fee in market value,
      * so the pact is a fair gamble rather than a jackpot or a scam. FortunaTest enforces this.
      */
@@ -38,10 +38,12 @@ public final class VFortuna {
         {Items.NETHERITE_SWORD, Items.NETHERITE_CHESTPLATE, Items.NETHERITE_PICKAXE}
     };
     private static final int[][] COUNTS = {
-        {14, 14, 14},
-        {1, 2, 1},
-        {3, 4, 28},
-        {6, 7, 4},
+        // Golden carrots/apples follow their gold + crop ingredients and shulker shells are
+        // no longer an AFK-farm jackpot, so those stacks are larger to keep variants equal.
+        {14, 14, 64},
+        {1, 2, 11},
+        {3, 21, 28},
+        {6, 37, 33},
         {1, 1, 1},
         {1, 1, 1}
     };
@@ -80,6 +82,8 @@ public final class VFortuna {
                 enchant.accept(net.minecraft.world.item.enchantment.Enchantments.SWEEPING_EDGE, 3);
             } else if (variant == 1) { // Netherite chestplate
                 enchant.accept(net.minecraft.world.item.enchantment.Enchantments.PROTECTION, 4);
+                // Keeps parity with the sword now that netherite gear follows its smithing cost.
+                enchant.accept(net.minecraft.world.item.enchantment.Enchantments.THORNS, 3);
             } else { // Netherite pickaxe
                 enchant.accept(net.minecraft.world.item.enchantment.Enchantments.EFFICIENCY, 5);
                 enchant.accept(net.minecraft.world.item.enchantment.Enchantments.FORTUNE, 3);
@@ -94,11 +98,33 @@ public final class VFortuna {
         return stack;
     }
 
-    /** 200k fixed entry fee for the Fortuna Pact. */
+    /** 200k reference baseline fee for the Fortuna Pact. */
     public static long entryPrice(net.minecraft.core.HolderLookup.Provider registries) {
         return 200_000L;
     }
+
+    /**
+     * Live server entry quote: never drops below the 200k reference floor, and scales up
+     * when early-gate commodities (Diamonds, Shulker Shells, Golden Apples, Totems) surge.
+     */
+    public static long liveEntryPrice(net.minecraft.core.HolderLookup.Provider registries) {
+        long base = entryPrice(registries);
+        double maxSurge = 1.0;
+        for (int tier = 0; tier <= 3; tier++) {
+            for (Item item : POOL[tier]) {
+                String id = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(item).toString();
+                maxSurge = Math.max(maxSurge, VMarketEngine.getMultiplier(id));
+            }
+        }
+        long raw = Math.round(base * maxSurge);
+        return Math.max(base, ((raw + 999L) / 1_000L) * 1_000L);
+    }
+
     public static void open(ServerPlayer player) {
+        if (!player.isAlive() || player.isRemoved() || player.isCreative() || player.isSpectator()) {
+            player.sendOverlayMessage(Component.translatable("vcoins.message.cannot_trade").withStyle(net.minecraft.ChatFormatting.RED));
+            return;
+        }
         player.openMenu(new SimpleMenuProvider((id, inv, p) -> new VFortunaMenu(id, inv), Component.translatable("fortuna.title")));
         VCoinsMod.syncCoins(player);
     }
@@ -106,6 +132,7 @@ public final class VFortuna {
         player.getInventory().placeItemBackInInventory(stack, net.minecraft.util.Prediction.SERVER_ONLY);
     }
     public static void action(ServerPlayer player, int action, long entry) {
+        if (!player.isAlive() || player.isRemoved() || player.isCreative() || player.isSpectator() || entry < 200_000L) return;
         FortunaRun r = run(player.getUUID());
         long now = System.nanoTime();
         if (now < r.nextAction) return;
@@ -116,13 +143,22 @@ public final class VFortuna {
             }
             VCoinsState.removeCoins(player.getUUID(), entry); r.start(action, RANDOM);
         } else if (action == 3 && r.active && r.tier < 5) {
+            if (r.anchor >= 0 && player.getInventory().getFreeSlot() < 0) {
+                player.sendOverlayMessage(Component.translatable("vcoins.gift.open_failed").withStyle(net.minecraft.ChatFormatting.RED)); return;
+            }
             // anchor >= 0 only exists in pacts saved before the Anchor charm was retired.
             if (!r.risk(RANDOM.nextInt(100)) && r.anchor >= 0) give(player, reward(r, r.anchor, player.registryAccess()));
         } else if (action == 4 && r.active) {
+            if (player.getInventory().getFreeSlot() < 0) {
+                player.sendOverlayMessage(Component.translatable("vcoins.gift.open_failed").withStyle(net.minecraft.ChatFormatting.RED)); return;
+            }
             r.claim(); give(player, reward(r, r.tier, player.registryAccess()));
         } else if (action == 5 && r.useCharm(RANDOM)) {
             // Reroll applied server-side; nothing else to hand out.
         } else if (action >= 6 && action <= 8 && !r.active && r.fragments >= REDEEM) {
+            if (player.getInventory().getFreeSlot() < 0) {
+                player.sendOverlayMessage(Component.translatable("vcoins.gift.open_failed").withStyle(net.minecraft.ChatFormatting.RED)); return;
+            }
             r.redeem(REDEEM);
             FortunaRun redemption = new FortunaRun(); redemption.choices[3] = action - 6;
             give(player, reward(redemption, 3, player.registryAccess()));

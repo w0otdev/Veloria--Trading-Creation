@@ -468,14 +468,14 @@ public class VBlackMarketScreen extends VeloriaContainerScreen<VBlackMarketScree
             return;
         }
 
-        // Revealed: trigger purchase
+        // Revealed: require authoritative server reveal before quoting or purchasing
+        if ((syncedRevealedMask & (1 << card)) == 0) return;
         boolean buyStack = click.button() == InputConstants.MOUSE_BUTTON_RIGHT || click.hasShiftDown();
         if (card >= syncedCards.size()) return;
         ItemStack item = syncedCards.get(card);
         long price = VBlackMarket.getDiscountedPrice(item, syncedEpochDay, syncedResetSequence);
         // One purchase delivers the complete displayed card quantity.
-        if (!VBlackMarket.isRomanGodItem(item) && !VBlackMarket.isMythicItem(item)
-                && !purchaseConfirm.checkOrArm(card, false, item, price, this.minecraft)) return;
+        if (!purchaseConfirm.checkOrArm(card, false, item, price, this.minecraft)) return;
         ClientPlayNetworking.send(new BlackMarketBuyPayload(card, buyStack));
     }
 
@@ -622,10 +622,13 @@ public class VBlackMarketScreen extends VeloriaContainerScreen<VBlackMarketScree
             }
 
             long start = flipStartTime[i];
-            boolean isFlipping = !VCoinsPurchaseConfirm.isReducedMotion() && isRevealed && start > 0 && now >= start && now < start + BM_FLIP_MS;
+            boolean serverRevealed = (syncedRevealedMask & (1 << i)) != 0;
+            boolean waitingServerReveal = isRevealed && !serverRevealed;
+            boolean isFlipping = !VCoinsPurchaseConfirm.isReducedMotion() && isRevealed && start > 0
+                    && now >= start && (now < start + BM_FLIP_MS || waitingServerReveal);
 
             if (isFlipping) {
-                float p = Math.clamp((float) (now - start) / BM_FLIP_MS, 0.0f, 1.0f);
+                float p = Math.clamp((float) (now - start) / BM_FLIP_MS, 0.0f, waitingServerReveal ? 0.49f : 1.0f);
                 float angle = p * (float) Math.PI;
                 float scaleX = (float) Math.abs(Math.cos(angle));
                 boolean isBackSide = angle < (Math.PI * 0.5);
@@ -799,12 +802,12 @@ public class VBlackMarketScreen extends VeloriaContainerScreen<VBlackMarketScree
                             extractor.fill(badgeX, badgeY, badgeX + badgeW, badgeY + badgeH, 0xEE1E0406);
                             int textColor = 0xFFFF7A66;
                             extractor.centeredText(this.font, Component.translatable("vcoins.mythic.badge"), cardBaseX + BM_CARD_W / 2, badgeY + 1, textColor);
-                            extractor.centeredText(this.font, Component.translatable("vcoins.black_market.free_claim"), cardBaseX + BM_CARD_W / 2, cardBaseY + BM_CARD_H + 15, 0xFF55FF55);
+                            extractor.centeredText(this.font, Component.literal("§e" + formatCompactNumber(price)), cardBaseX + BM_CARD_W / 2, cardBaseY + BM_CARD_H + 15, 0xFFFFFF55);
                         } else {
                             extractor.fill(badgeX, badgeY, badgeX + badgeW, badgeY + badgeH, 0xEE140206);
                             int textColor = 0xFFFFE6A3;
                             extractor.centeredText(this.font, Component.translatable("vcoins.black_market.god_badge"), cardBaseX + BM_CARD_W / 2, badgeY + 1, textColor);
-                            extractor.centeredText(this.font, Component.translatable("vcoins.black_market.free_claim"), cardBaseX + BM_CARD_W / 2, cardBaseY + BM_CARD_H + 15, 0xFF55FF55);
+                            extractor.centeredText(this.font, Component.literal("§e" + formatCompactNumber(price)), cardBaseX + BM_CARD_W / 2, cardBaseY + BM_CARD_H + 15, 0xFFFFFF55);
                         }
                     } else {
                         extractor.centeredText(this.font, Component.literal("§a-" + disc + "%"),                  cardBaseX + BM_CARD_W / 2, cardBaseY + BM_CARD_H + 3,  0xFF55FF55);
@@ -980,16 +983,12 @@ public class VBlackMarketScreen extends VeloriaContainerScreen<VBlackMarketScree
                 if (discount > 0) {
                     tooltip.add(Component.translatable("vcoins.black_market.discount", discount).withStyle(ChatFormatting.GREEN));
                 }
-                if (VBlackMarket.isRomanGodItem(stack) || VBlackMarket.isMythicItem(stack)) {
-                    tooltip.add(Component.translatable("vcoins.black_market.free_claim").withStyle(ChatFormatting.GREEN));
-                } else {
-                    tooltip.add(Component.translatable("vcoins.black_market.buy_price", formatNumber(price)).withStyle(ChatFormatting.YELLOW));
-                }
+                tooltip.add(Component.translatable("vcoins.black_market.buy_price", formatNumber(price)).withStyle(ChatFormatting.YELLOW));
                 boolean isPurchased = (syncedPurchasedMask & (1 << cardIndex)) != 0;
                 if (isPurchased) {
                     tooltip.add(Component.translatable("vcoins.black_market.already_bought").withStyle(ChatFormatting.RED));
                 } else {
-                    tooltip.add(Component.translatable(VBlackMarket.isRomanGodItem(stack) || VBlackMarket.isMythicItem(stack) ? "vcoins.black_market.claim_left" : "vcoins.tooltip.buy_left").withStyle(ChatFormatting.GRAY));
+                    tooltip.add(Component.translatable("vcoins.tooltip.buy_left").withStyle(ChatFormatting.GRAY));
                 }
                 extractor.setTooltipForNextFrame(this.font, tooltip, stack.getTooltipImage(), mouseX, mouseY,
                         stack.get(net.minecraft.core.component.DataComponents.TOOLTIP_STYLE), true);

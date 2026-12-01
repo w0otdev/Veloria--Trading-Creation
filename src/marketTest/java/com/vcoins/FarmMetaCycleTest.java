@@ -12,10 +12,13 @@ public final class FarmMetaCycleTest {
         String[] items = {"iron_ingot", "gold_ingot", "copper_ingot", "coal", "redstone",
                 "lapis_lazuli", "diamond", "netherite_ingot", "emerald", "oak_log", "stone",
                 "sand", "clay_ball", "white_wool", "wheat", "beef", "sugar_cane", "slime_ball",
-                "gunpowder", "blaze_rod", "prismarine", "quartz", "ender_pearl", "nether_star"};
+                "gunpowder", "blaze_rod", "prismarine", "quartz", "ender_pearl", "nether_star",
+                "ancient_debris", "wither_skeleton_skull", "elytra", "heart_of_the_sea"};
         boolean ironSurge = false;
         boolean ironCrash = false;
         boolean rareCrash = false;
+        boolean scarceThousandPercentSurge = false;
+        boolean abundantCapped = false;
         for (long cycle = 0; cycle < 100; cycle++) {
             long start = cycle * FarmMetaCycle.CYCLE_SECONDS;
             long peak = start + FarmMetaCycle.CYCLE_SECONDS / 2;
@@ -28,18 +31,35 @@ public final class FarmMetaCycleTest {
             require(metas.equals(FarmMetaCycle.activeMetas(peak)), "Schedule reproducible after cache replacement");
             for (String item : items) {
                 String key = "minecraft:" + item;
+                VCoinsPricing.MarketTier tier = VCoinsPricing.getMarketTier(key);
+                double tierMax = FarmMetaCycle.maxMultiplierFor(tier);
                 double direction = FarmMetaCycle.influence(key, peak);
-                double value = FarmMetaCycle.apply(key, peak, 1);
-                if (direction == 1) require(value >= 3.92, "Surge approaches +300%: " + key);
+                double value = FarmMetaCycle.apply(key, peak, 1, tier);
+                if (direction == 1) {
+                    switch (tier) {
+                        case ABUNDANT_NATURAL -> {
+                            require(value >= 1.55 && value <= FarmMetaCycle.ABUNDANT_MAX_MULTIPLIER,
+                                    "Abundant natural surge stays tightly capped: " + key + " = " + value);
+                            abundantCapped = true;
+                        }
+                        case STANDARD -> require(value >= 3.92 && value <= FarmMetaCycle.STANDARD_MAX_MULTIPLIER,
+                                "Standard craftable surge approaches +300%: " + key + " = " + value);
+                        case UNCRAFTABLE_SCARCE -> {
+                            require(value >= 13.0, "Uncraftable scarce primary surge exceeds +1,200%: " + key + " = " + value);
+                            scarceThousandPercentSurge = true;
+                        }
+                    }
+                }
                 if (direction == -1) require(value <= 0.061, "Crash approaches -95%: " + key);
                 if (item.equals("diamond") && direction == -1) rareCrash = true;
-                require(Math.abs(FarmMetaCycle.apply(key, start - 1, 1)
-                        - FarmMetaCycle.apply(key, start, 1)) < 0.002, "No ten-day discontinuity");
+                require(Math.abs(FarmMetaCycle.apply(key, start - 1, 1, tier)
+                        - FarmMetaCycle.apply(key, start, 1, tier)) < 0.002, "No ten-day discontinuity");
                 for (int sample = 0; sample < 40; sample++) {
                     long time = start + sample * FarmMetaCycle.CYCLE_SECONDS / 40;
-                    for (double baseline : new double[]{0.25, 0.8, 1, 3, 4}) {
-                        double quote = FarmMetaCycle.apply(key, time, baseline);
-                        require(quote >= 0.05 && quote <= 4 && Double.isFinite(quote), "Hard price bounds");
+                    for (double baseline : new double[]{0.25, 0.8, 1, 3, 4, 25}) {
+                        double quote = FarmMetaCycle.apply(key, time, baseline, tier);
+                        require(quote >= 0.05 && quote <= tierMax && Double.isFinite(quote),
+                                "Hard tier price bounds for " + key + " (" + tier + "): " + quote);
                     }
                 }
             }
@@ -54,7 +74,8 @@ public final class FarmMetaCycleTest {
                 require(FarmMetaCycle.influence("minecraft:unrelated|iron", peak) == 0, "Enchantment text cannot match a family");
             }
         }
-        require(ironSurge && ironCrash && rareCrash, "Both directions occur, including rare-item crashes");
+        require(ironSurge && ironCrash && rareCrash && scarceThousandPercentSurge && abundantCapped,
+                "All tier behaviors exercised across 100 ten-day cycles");
         for (double baseline : new double[]{0.25, 1, 3, 4}) {
             HashSet<Double> quotes = new HashSet<>();
             for (long second = 0; second < 600; second++) quotes.add(FarmMetaCycle.apply("mod:unrelated", second, baseline));

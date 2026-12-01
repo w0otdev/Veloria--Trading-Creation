@@ -6,7 +6,6 @@ import com.mojang.brigadier.arguments.IntegerArgumentType;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.core.component.DataComponents;
-import net.minecraft.core.registries.Registries;
 import net.minecraft.world.item.*;
 import net.minecraft.world.item.component.*;
 import net.minecraft.world.level.storage.*;
@@ -15,6 +14,10 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 /** Physical gift Shulkers; legacy virtual balances remain redeemable. */
 public final class VGiftBox {
     public static void showMenu(ServerPlayer player) {
+        if (player.isCreative() || player.isSpectator()) {
+            player.sendSystemMessage(Component.translatable("vcoins.message.cannot_trade").withStyle(net.minecraft.ChatFormatting.RED));
+            return;
+        }
         player.openMenu(new net.minecraft.world.SimpleMenuProvider((id, inv, p) -> new VGiftBoxMenu(id, inv),
                 Component.literal("Gift Box")));
         VCoinsMod.syncCoins(player);
@@ -143,6 +146,15 @@ public final class VGiftBox {
                     }
                 }
             }
+            var sulfurContent = nested.get(DataComponents.SULFUR_CUBE_CONTENT);
+            if (sulfurContent != null) {
+                ItemStack inner = sulfurContent.absorbedBlockItemStack().create();
+                ItemStack sanitizedInner = networkView(inner);
+                if (sanitizedInner != inner) {
+                    if (nested == stack) nested = stack.copy();
+                    nested.set(DataComponents.SULFUR_CUBE_CONTENT, SulfurCubeContent.ofNonEmpty(sanitizedInner));
+                }
+            }
             return nested;
         }
         ItemStack visible = stack.copy();
@@ -154,7 +166,7 @@ public final class VGiftBox {
     private static void replaceContents(ItemStack stack, net.minecraft.core.component.DataComponentType type, Object value) {
         stack.set(type, value);
     }
-    static int boxTier(ItemStack stack) {
+    public static int boxTier(ItemStack stack) {
         if (!isGiftBox(stack)) return -1;
         int tier = stack.get(DataComponents.CUSTOM_DATA).copyTag().getIntOr("VGiftBoxTier", -1);
         return tier >= 0 && tier < BOX_ITEMS.length && stack.is(BOX_ITEMS[tier]) ? tier : -1;
@@ -166,6 +178,7 @@ public final class VGiftBox {
         return box;
     }
     static boolean purchase(ServerPlayer player, int tier) {
+        if (player.isCreative() || player.isSpectator()) return false;
         int slot = player.getInventory().getFreeSlot();
         ItemStack box = purchaseBox(player.getUUID(), tier, slot >= 0 && player.isAlive(), player.registryAccess());
         if (box.isEmpty()) return false;
@@ -173,6 +186,9 @@ public final class VGiftBox {
         VCoinsState.checkpoint(player);
         VCoinsMod.syncCoins(player);
         player.inventoryMenu.broadcastChanges();
+        if (net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking.canSend(player, GiftBoxEventPayload.ID)) {
+            net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking.send(player, GiftBoxEventPayload.purchased(tier));
+        }
         return true;
     }
     static int owned(ServerPlayer player, int tier) {
@@ -191,15 +207,48 @@ public final class VGiftBox {
         box.shrink(1);
         return contents;
     }
+    private static int countEmptyMainSlots(ServerPlayer player) {
+        int empty = 0;
+        for (int i = 0; i < 36; i++) {
+            if (player.getInventory().getItem(i).isEmpty()) empty++;
+        }
+        return empty;
+    }
     private static int burst(ServerPlayer player, ItemStack box) {
-        if (!player.isAlive() || player.isSpectator()) return 0;
+        if (!player.isAlive() || player.isSpectator() || player.isCreative()) return 0;
         int tier = boxTier(box);
+        if (tier < 0 || box.getCount() != 1) return 0;
+        boolean freesMainSlot = false;
+        for (int i = 0; i < 36; i++) {
+            if (player.getInventory().getItem(i) == box) {
+                freesMainSlot = true;
+                break;
+            }
+        }
+        if (countEmptyMainSlots(player) + (freesMainSlot ? 1 : 0) < 5) {
+            player.sendOverlayMessage(Component.translatable("vcoins.gift.open_failed").withStyle(net.minecraft.ChatFormatting.RED));
+            return 0;
+        }
+        int quality = Math.clamp(box.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY)
+                .copyTag().getIntOr("VGiftBoxQuality", 0), 0, 3);
         List<ItemStack> contents = consumeBox(box);
         if (contents.isEmpty()) return 0;
-        // Inspect the consumed rewards, before drop() can take ownership of their stacks.
         ItemStack jackpotReward = contents.stream().filter(item -> item.is(jackpot(tier)))
                 .findFirst().map(ItemStack::copy).orElse(ItemStack.EMPTY);
-        for (ItemStack item : contents) player.drop(item, false, net.minecraft.util.Prediction.SERVER_ONLY);
+        if (!jackpotReward.isEmpty()) {
+            quality = 3;
+        }
+        List<ItemStack> showcaseOrder = new ArrayList<>(contents.size());
+        for (ItemStack item : contents) {
+            player.getInventory().placeItemBackInInventory(item.copy(), net.minecraft.util.Prediction.SERVER_ONLY);
+            showcaseOrder.add(item.copy());
+        }
+        showcaseOrder.sort(Comparator
+                .comparing((ItemStack s) -> s.is(jackpot(tier)))
+                .thenComparingLong(s -> VCoinsPricing.getReferencePrice(s) * s.getCount()));
+        long totalValue = showcaseOrder.stream()
+                .mapToLong(s -> VCoinsPricing.getReferencePrice(s) * s.getCount())
+                .sum();
         var level = player.level();
         level.sendParticles(net.minecraft.core.particles.ParticleTypes.FIREWORK,
                 player.getX(), player.getY() + 1, player.getZ(), 60, 0.45, 0.55, 0.45, 0.16);
@@ -209,6 +258,10 @@ public final class VGiftBox {
                 net.minecraft.sounds.SoundEvents.SHULKER_BOX_OPEN, net.minecraft.sounds.SoundSource.PLAYERS, 0.7f, 1f);
         VCoinsState.checkpoint(player);
         player.inventoryMenu.broadcastChanges();
+        if (net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking.canSend(player, GiftBoxEventPayload.ID)) {
+            net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking.send(
+                    player, GiftBoxEventPayload.opened(tier, quality, showcaseOrder, totalValue));
+        }
         if (!jackpotReward.isEmpty()) {
             Component announcement = Component.translatable("vcoins.gift.jackpot_announcement",
                     player.getDisplayName(), tier + 1, jackpotReward.getCount(), jackpotReward.getHoverName())
@@ -228,6 +281,10 @@ public final class VGiftBox {
     public static void register(com.mojang.brigadier.CommandDispatcher<net.minecraft.commands.CommandSourceStack> dispatcher) {
         dispatcher.register(Commands.literal("giftbox").executes(ctx -> {
             var player = ctx.getSource().getPlayerOrException();
+            if (player.isCreative() || player.isSpectator()) {
+                player.sendSystemMessage(Component.translatable("vcoins.message.cannot_trade").withStyle(net.minecraft.ChatFormatting.RED));
+                return 0;
+            }
             showMenu(player);
             player.sendSystemMessage(Component.literal("Gift Box: /giftbox buy <1-5> | /giftbox open <1-5>"));
             player.sendSystemMessage(Component.translatable("vcoins.gift.odds"));
@@ -243,17 +300,20 @@ public final class VGiftBox {
                 open(ctx.getSource().getPlayerOrException(), IntegerArgumentType.getInteger(ctx, "tier") - 1)))));
     }
     static int open(ServerPlayer player, int tier) {
-        if (tier < 0 || tier >= PRICES.length) return 0;
+        if (tier < 0 || tier >= PRICES.length || player.isCreative() || player.isSpectator()) return 0;
         for (int slot = 0; slot < player.getInventory().getContainerSize(); slot++) {
             ItemStack box = player.getInventory().getItem(slot);
             if (boxTier(box) == tier) return burst(player, box);
         }
         // Redeem previously purchased virtual boxes without charging again.
         var counts = boxes(player.getUUID());
-        if (counts[tier] > 0 && player.isAlive() && !player.isSpectator()) {
+        if (counts[tier] > 0 && player.isAlive() && !player.isSpectator() && !player.isCreative()) {
             ItemStack legacy = createBox(tier, RANDOM, player.registryAccess());
-            counts[tier]--;
-            return burst(player, legacy);
+            if (burst(player, legacy) == 1) {
+                counts[tier]--;
+                VCoinsState.checkpoint(player);
+                return 1;
+            }
         }
         player.sendSystemMessage(Component.translatable("vcoins.gift.open_failed"));
         return 0;

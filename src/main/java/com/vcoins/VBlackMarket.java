@@ -68,6 +68,7 @@ public class VBlackMarket {
     private static long currentEpochDay = 0L;
     private static long lastSavedEpochSecond = 0L;
     private static int adminResetCount = 0;
+    private static long worldSecretSalt = new java.security.SecureRandom().nextLong();
     private static boolean timeAnomalyDetected = false;
     private static int tickCounter = 0;
     private static MinecraftServer activeServer = null;
@@ -75,8 +76,11 @@ public class VBlackMarket {
     // Anti-cheat: nanoTime is monotonic and unaffected by system clock changes
     private static long nanoAnchor = 0L;
     private static long epochAnchor = 0L;
+    private static long anomalyMonoStartNano = 0L;
+    private static long anomalyWallStartEpoch = 0L;
     private static final long FORWARD_TOLERANCE_SEC = 90L;
     private static final long BACKWARD_TOLERANCE_SEC = 30L;
+    private static final long ANOMALY_RECOVERY_STABLE_SEC = 60L;
 
     public static class PlayerDailyRecord {
         public long day;
@@ -990,7 +994,13 @@ public class VBlackMarket {
                 .withStyle(ChatFormatting.LIGHT_PURPLE, ChatFormatting.BOLD));
         stack.set(DataComponents.LORE, new ItemLore(List.of(
                 Component.translatable("vcoins.mythic.header").withStyle(ChatFormatting.LIGHT_PURPLE, ChatFormatting.BOLD),
-                Component.translatable("vcoins.black_market.free_claim").withStyle(ChatFormatting.GREEN))));
+                blackMarketValuationLine(getRomanGodItemPrice(stack)))));
+    }
+
+    /** Lore line showing the stored Black Market valuation, matching other priced items. */
+    public static Component blackMarketValuationLine(long price) {
+        return Component.translatable("vcoins.roman.price", String.format(java.util.Locale.ROOT, "%,d", Math.max(0L, price)))
+                .withStyle(ChatFormatting.GOLD);
     }
 
     public static Component getRomanGodItemComponent(ItemStack stack) {
@@ -1110,6 +1120,13 @@ public class VBlackMarket {
         return 0L;
     }
 
+    /** Fixed Black Market price for Legend/Mythic relics; legacy relics without a stored price use the tier floor. */
+    public static long getRelicBlackMarketPrice(ItemStack stack) {
+        long stored = getRomanGodItemPrice(stack);
+        if (stored > 0) return stored;
+        return isMythicItem(stack) ? 15_001_000_000L : 300_000_000L;
+    }
+
     public static String getRomanGodItemName(ItemStack stack) {
         if (stack == null || stack.isEmpty()) return "";
         CustomData data = stack.get(DataComponents.CUSTOM_DATA);
@@ -1169,7 +1186,9 @@ public class VBlackMarket {
                         .withHoverEvent(stack.getDisplayName().getStyle().getHoverEvent()));
         Component detail = Component.literal(mythic ? "  ✧ " : "  ◆ ")
                 .withStyle(mythic ? ChatFormatting.LIGHT_PURPLE : ChatFormatting.GOLD).append(itemLink);
-        Component value = Component.translatable("vcoins.black_market.free_claim").withStyle(ChatFormatting.GREEN);
+        Component value = Component.translatable("vcoins.roman.chat.value",
+                String.format(java.util.Locale.ROOT, "%,d", price > 0 ? price : getRelicBlackMarketPrice(stack)))
+                .withStyle(ChatFormatting.GOLD);
         for (ServerPlayer recipient : activeServer.getPlayerList().getPlayers()) {
             recipient.sendSystemMessage(Component.empty().append(heading).append("\n")
                     .append(actor).append("\n").append(detail).append("\n").append(value));
@@ -1184,7 +1203,7 @@ public class VBlackMarket {
     }
 
     public static int getDiscountPercent(ItemStack stack, long epochDay, int resetSequence) {
-        if (isRomanGodItem(stack)) {
+        if (isRomanGodItem(stack) || isMythicItem(stack)) {
             return 0;
         }
         String id = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
@@ -1201,7 +1220,7 @@ public class VBlackMarket {
      */
     public static long getDiscountedPrice(ItemStack stack, long epochDay, int resetSequence) {
         if (stack == null || stack.isEmpty()) return 0;
-        if (isRomanGodItem(stack) || isMythicItem(stack)) return 0L;
+        if (isRomanGodItem(stack) || isMythicItem(stack)) return getRelicBlackMarketPrice(stack);
 
         // Regular black market items use STATIC base reference price without dynamic market multiplier
         long referencePrice = VCoinsPricing.getBlackMarketReferencePrice(stack);
@@ -1325,6 +1344,10 @@ public class VBlackMarket {
 
 
     public static synchronized boolean useBankedReset(ServerPlayer player) {
+        if (player == null || !player.isAlive() || player.isRemoved() || player.isSpectator() || player.isCreative()
+                || !(player.containerMenu instanceof VBlackMarketScreenHandler)) {
+            return false;
+        }
         PlayerDailyRecord playerRecord = getPlayerRecord(player.getUUID());
         if (playerRecord.bankedResets <= 0) {
             return false;
@@ -1334,8 +1357,9 @@ public class VBlackMarket {
         playerRecord.revealedMask = 0;
         playerRecord.purchasedMask = 0;
 
-        // Roll dedicated new batch of cards for this player's reset
-        long seed = (playerRecord.day * 3123456789L + playerRecord.resetSequence * 10007L + player.getUUID().getMostSignificantBits());
+        // Server-secret salt prevents offline PRNG seed pre-calculation of Mythic/Legend resets.
+        long seed = (playerRecord.day * 3123456789L + playerRecord.resetSequence * 10007L + player.getUUID().getMostSignificantBits())
+                ^ worldSecretSalt;
         Random random = new Random(seed);
         List<Item> candidates = new ArrayList<>(List.of(VALUABLE_POOL));
         Collections.shuffle(candidates, random);
@@ -1371,7 +1395,7 @@ public class VBlackMarket {
         currentEpochDay = today;
         dailyItems.clear();
 
-        long seed = (today * 3123456789L + adminResetCount * 987654321L + 1013904223L);
+        long seed = (today * 3123456789L + adminResetCount * 987654321L + 1013904223L) ^ worldSecretSalt;
         Random random = new Random(seed);
         List<Item> candidates = new ArrayList<>(List.of(VALUABLE_POOL));
         Collections.shuffle(candidates, random);
@@ -1407,7 +1431,8 @@ public class VBlackMarket {
         playerRecord.purchasedMask = 0;
         playerRecord.resetSequence++;
 
-        long seed = (playerRecord.day * 3123456789L + playerRecord.resetSequence * 10007L + player.getUUID().getMostSignificantBits());
+        long seed = (playerRecord.day * 3123456789L + playerRecord.resetSequence * 10007L + player.getUUID().getMostSignificantBits())
+                ^ worldSecretSalt;
         Random random = new Random(seed);
         List<Item> candidates = new ArrayList<>(List.of(VALUABLE_POOL));
         Collections.shuffle(candidates, random);
@@ -1583,6 +1608,7 @@ public class VBlackMarket {
 
     public static synchronized void claimCard(ServerPlayer player, int slotIndex) {
         if (player == null || slotIndex < 0 || slotIndex >= DAILY_ITEM_COUNT || !player.isAlive() || player.isRemoved()
+                || player.isSpectator() || player.isCreative()
                 || !(player.containerMenu instanceof VBlackMarketScreenHandler)) {
             return;
         }
@@ -1611,6 +1637,18 @@ public class VBlackMarket {
             return;
         }
 
+        int maxStack = Math.max(1, displayed.getMaxStackSize());
+        int neededSlots = (displayed.getCount() + maxStack - 1) / maxStack;
+        int freeSlots = 0;
+        for (int i = 0; i < 36; i++) {
+            if (player.getInventory().getItem(i).isEmpty()) freeSlots++;
+        }
+        if (freeSlots < neededSlots) {
+            player.sendOverlayMessage(Component.translatable("vcoins.gift.open_failed").withStyle(ChatFormatting.RED));
+            VTradeScreenHandler.sendSoundToPlayer(player, SoundEvents.VILLAGER_NO, 1.0f, 1.0f);
+            return;
+        }
+
         long price = getDiscountedPrice(displayed, rec.day, rec.resetSequence);
         if (!payForCard(player.getUUID(), slotIndex)) {
             player.sendOverlayMessage(Component.translatable("vcoins.message.not_enough",
@@ -1625,11 +1663,18 @@ public class VBlackMarket {
         }
 
         ItemStack reward = displayed.copy();
-        // Only equipment is bound; ordinary materials remain normal trade goods.
+        // Equipment stays strictly bound; non-equipment bundles strip VCardTier and cap resale at 75% of paid price.
         if (isEquipment(reward)) {
             stampEquipment(reward);
             CustomData.update(DataComponents.CUSTOM_DATA, reward, tag -> {
                 tag.putBoolean("VBlackMarketPurchased", true);
+            });
+        } else {
+            long paidUnit = Math.max(1L, price / Math.max(1, reward.getCount()));
+            CustomData.update(DataComponents.CUSTOM_DATA, reward, tag -> {
+                tag.remove("VCardTier");
+                tag.putBoolean("VBlackMarketPurchased", true);
+                tag.putLong("VBlackMarketPaidUnit", paidUnit);
             });
         }
         while (!reward.isEmpty()) {
@@ -1646,7 +1691,7 @@ public class VBlackMarket {
                 displayed.getHoverName()).withStyle(ChatFormatting.GREEN));
 
         if (isRomanGodItem(displayed) || isMythicItem(displayed)) {
-            broadcastGodItemPurchased(player, displayed, getRomanGodItemPrice(displayed));
+            broadcastGodItemPurchased(player, displayed, price);
             PlayerDailyRecord claimRec = getPlayerRecord(player.getUUID());
             claimRec.lifetimeFlipCount = 0;
             // Reset lucky bar on legend/mystic claim
@@ -1665,18 +1710,39 @@ public class VBlackMarket {
         var items = getItemsForPlayer(id);
         if (slotIndex >= items.size() || items.get(slotIndex).isEmpty()) return false;
         long price = getDiscountedPrice(items.get(slotIndex), rec.day, rec.resetSequence);
-        boolean freeRelic = isRomanGodItem(items.get(slotIndex)) || isMythicItem(items.get(slotIndex));
-        if (!freeRelic && (price <= 0 || VCoinsState.getCoins(id) < price)) return false;
-        if (!freeRelic) VCoinsState.removeCoins(id, price);
+        if (price <= 0 || VCoinsState.getCoins(id) < price) return false;
+        VCoinsState.removeCoins(id, price);
         rec.purchasedMask |= bit;
         return true;
+    }
+
+    static List<ItemStack> maskedViewForPlayer(List<ItemStack> items, int revealedMask) {
+        List<ItemStack> masked = new ArrayList<>(items.size());
+        for (int i = 0; i < items.size(); i++) {
+            ItemStack orig = items.get(i);
+            if ((revealedMask & (1 << i)) != 0 || orig.isEmpty()) {
+                masked.add(orig.copy());
+            } else {
+                ItemStack placeholder = new ItemStack(Items.PAPER);
+                boolean mythic = isMythicItem(orig);
+                boolean god = isRomanGodItem(orig);
+                if (mythic || god) {
+                    CustomData.update(DataComponents.CUSTOM_DATA, placeholder, tag -> {
+                        tag.putBoolean("VRomanGodItem", true);
+                        if (mythic) tag.putString("VCardTier", "mythic");
+                    });
+                }
+                masked.add(placeholder);
+            }
+        }
+        return masked;
     }
 
     public static void syncToPlayer(ServerPlayer player) {
         VMarketEngine.syncToPlayer(player);
         PlayerDailyRecord playerRecord = getPlayerRecord(player.getUUID());
         long secondsLeft = getSecondsUntilReset();
-        List<ItemStack> items = getItemsForPlayer(player.getUUID());
+        List<ItemStack> items = maskedViewForPlayer(getItemsForPlayer(player.getUUID()), playerRecord.revealedMask);
         ServerPlayNetworking.send(player, new BlackMarketSyncPayload(
                 secondsLeft, playerRecord.revealedMask, playerRecord.purchasedMask, playerRecord.day,
                 playerRecord.bankedResets, playerRecord.resetSequence, items,
@@ -1689,37 +1755,68 @@ public class VBlackMarket {
         checkAndRefreshDaily(today, force, server);
     }
 
-    private static synchronized void checkAndRefreshDaily(long today, boolean force, MinecraftServer server) {
-        long nowEpoch = Instant.now().getEpochSecond();
-        long nowNano  = System.nanoTime();
-
+    private static boolean verifyAndRecoverClock(long nowEpoch, long nowNano) {
         if (nanoAnchor == 0L) {
-            nanoAnchor  = nowNano;
+            nanoAnchor = nowNano;
             epochAnchor = nowEpoch;
+        }
+        if (lastSavedEpochSecond > 0 && nowEpoch < (lastSavedEpochSecond - BACKWARD_TOLERANCE_SEC)) {
+            timeAnomalyDetected = true;
+            anomalyMonoStartNano = 0L;
+            VCoinsMod.LOGGER.warn("[VBlackMarket] Clock rollback detected: saved={} now={}",
+                    lastSavedEpochSecond, nowEpoch);
+            return false;
         }
 
         long realElapsedSec = (nowNano - nanoAnchor) / 1_000_000_000L;
         long wallElapsedSec = nowEpoch - epochAnchor;
         if (wallElapsedSec > realElapsedSec + FORWARD_TOLERANCE_SEC) {
-            timeAnomalyDetected = true;
-            VCoinsMod.LOGGER.warn("[VBlackMarket] Clock forward anomaly: wall={}s mono={}s",
-                wallElapsedSec, realElapsedSec);
-            return;
-        }
-
-        if (lastSavedEpochSecond > 0 && nowEpoch < (lastSavedEpochSecond - BACKWARD_TOLERANCE_SEC)) {
-            timeAnomalyDetected = true;
-            VCoinsMod.LOGGER.warn("[VBlackMarket] Clock rollback detected: saved={} now={}",
-                lastSavedEpochSecond, nowEpoch);
-            return;
-        }
-
-        timeAnomalyDetected = false;
-        if (nowEpoch > epochAnchor) {
-            nanoAnchor  = nowNano;
+            // OS Sleep / Hibernate pauses nanoTime while wall clock advances. Lock temporarily,
+            // then re-anchor automatically once 60 monotonic seconds confirm 1:1 clock stability.
+            if (anomalyMonoStartNano == 0L) {
+                anomalyMonoStartNano = nowNano;
+                anomalyWallStartEpoch = nowEpoch;
+                timeAnomalyDetected = true;
+                VCoinsMod.LOGGER.warn("[VBlackMarket] Clock forward jump: wall={}s mono={}s (awaiting 60s stability)",
+                        wallElapsedSec, realElapsedSec);
+                return false;
+            }
+            long stableMonoSec = (nowNano - anomalyMonoStartNano) / 1_000_000_000L;
+            long stableWallSec = nowEpoch - anomalyWallStartEpoch;
+            if (Math.abs(stableWallSec - stableMonoSec) > 5L) {
+                anomalyMonoStartNano = nowNano;
+                anomalyWallStartEpoch = nowEpoch;
+                timeAnomalyDetected = true;
+                return false;
+            }
+            if (stableMonoSec < ANOMALY_RECOVERY_STABLE_SEC) {
+                timeAnomalyDetected = true;
+                return false;
+            }
+            // Clock proved stable after sleep/suspend: re-anchor cleanly.
+            nanoAnchor = nowNano;
             epochAnchor = nowEpoch;
+            anomalyMonoStartNano = 0L;
+            anomalyWallStartEpoch = 0L;
+        } else {
+            anomalyMonoStartNano = 0L;
+            anomalyWallStartEpoch = 0L;
+            if (nowEpoch > epochAnchor) {
+                nanoAnchor = nowNano;
+                epochAnchor = nowEpoch;
+            }
         }
+        timeAnomalyDetected = false;
         lastSavedEpochSecond = Math.max(lastSavedEpochSecond, nowEpoch);
+        return true;
+    }
+
+    private static synchronized void checkAndRefreshDaily(long today, boolean force, MinecraftServer server) {
+        long nowEpoch = Instant.now().getEpochSecond();
+        long nowNano  = System.nanoTime();
+        if (!verifyAndRecoverClock(nowEpoch, nowNano)) {
+            return;
+        }
 
         if (!force && today == currentEpochDay && !dailyItems.isEmpty()) {
             return;
@@ -1728,7 +1825,7 @@ public class VBlackMarket {
         dailyItems.clear();
         currentEpochDay = today;
 
-        long seed = (today * 3123456789L + (long) adminResetCount * 987654321L + 1013904223L);
+        long seed = (today * 3123456789L + (long) adminResetCount * 987654321L + 1013904223L) ^ worldSecretSalt;
         Random random = new Random(seed);
 
         List<Item> candidates = new ArrayList<>(List.of(VALUABLE_POOL));
@@ -1795,23 +1892,15 @@ public class VBlackMarket {
             if (tickCounter % 200 == 0) {
                 long nowNano  = System.nanoTime();
                 long nowEpoch = Instant.now().getEpochSecond();
-
-                if (nanoAnchor != 0L) {
-                    long realElapsed = (nowNano - nanoAnchor) / 1_000_000_000L;
-                    long wallElapsed = nowEpoch - epochAnchor;
-                    if (wallElapsed > realElapsed + FORWARD_TOLERANCE_SEC) {
-                        if (!timeAnomalyDetected) {
-                            timeAnomalyDetected = true;
-                            VCoinsMod.LOGGER.warn("[VBlackMarket] Tick drift: wall={}s mono={}s",
-                                wallElapsed, realElapsed);
-                            for (ServerPlayer p : server.getPlayerList().getPlayers()) {
-                                p.sendSystemMessage(Component.literal(
-                                    "§c[Veloria] §eChợ Đen tạm khóa do phát hiện chỉnh sửa đồng hồ hệ thống."));
-                            }
+                boolean wasAnomaly = timeAnomalyDetected;
+                if (!verifyAndRecoverClock(nowEpoch, nowNano)) {
+                    if (!wasAnomaly && timeAnomalyDetected) {
+                        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+                            p.sendSystemMessage(Component.literal(
+                                "§c[Veloria] §eChợ Đen tạm khóa do phát hiện độ lệch đồng hồ hệ thống (sẽ tự mở lại khi ổn định)."));
                         }
-                        lastSavedEpochSecond = Math.max(lastSavedEpochSecond, nowEpoch);
-                        return;
                     }
+                    return;
                 }
 
                 long today = nowEpoch / 86400L;
@@ -1824,7 +1913,6 @@ public class VBlackMarket {
                         syncToPlayer(player);
                     }
                 }
-                lastSavedEpochSecond = Math.max(lastSavedEpochSecond, nowEpoch);
             }
         });
     }
@@ -1836,11 +1924,14 @@ public class VBlackMarket {
         currentEpochDay = 0L;
         lastSavedEpochSecond = 0L;
         adminResetCount = 0;
+        worldSecretSalt = new java.security.SecureRandom().nextLong();
         timeAnomalyDetected = false;
         tickCounter = 0;
         activeServer = null;
         nanoAnchor = 0L;
         epochAnchor = 0L;
+        anomalyMonoStartNano = 0L;
+        anomalyWallStartEpoch = 0L;
     }
 
     private static void load(MinecraftServer server) {
@@ -1863,6 +1954,7 @@ public class VBlackMarket {
             currentEpochDay = data.day;
             lastSavedEpochSecond = data.lastSavedEpochSecond;
             adminResetCount = data.adminResetCount;
+            worldSecretSalt = data.secretSalt != 0L ? data.secretSalt : new java.security.SecureRandom().nextLong();
             dailyItems.clear();
             if (data.items != null) {
                 populateLoadedEntries(data.items, dailyItems);
@@ -1930,7 +2022,7 @@ public class VBlackMarket {
                     rec.luckyFlipCount, rec.luckyPercent));
         }
 
-        return new MarketSaveData(currentEpochDay, lastSavedEpochSecond, adminResetCount, itemEntries, recordMap);
+        return new MarketSaveData(currentEpochDay, lastSavedEpochSecond, adminResetCount, worldSecretSalt, itemEntries, recordMap);
     }
 
     private static void writeSnapshot(Path target, MarketSaveData data) {
@@ -2167,5 +2259,5 @@ public class VBlackMarket {
     private static Future<?> pendingSave;
 
     private record PlayerRecordData(long day, int revealedMask, int purchasedMask, int bankedResets, int resetSequence, List<BlackMarketItemEntry> customItems, int lifetimeFlipCount, boolean legendNextReset, boolean mythicNextReset, int luckyFlipCount, int luckyPercent) {}
-    private record MarketSaveData(long day, long lastSavedEpochSecond, int adminResetCount, List<BlackMarketItemEntry> items, Map<String, PlayerRecordData> playerRecords) {}
+    private record MarketSaveData(long day, long lastSavedEpochSecond, int adminResetCount, long secretSalt, List<BlackMarketItemEntry> items, Map<String, PlayerRecordData> playerRecords) {}
 }

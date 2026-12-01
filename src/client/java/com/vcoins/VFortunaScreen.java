@@ -26,7 +26,7 @@ public final class VFortunaScreen extends VeloriaContainerScreen<VFortunaMenu> {
             Identifier.fromNamespaceAndPath("vcoins", "textures/gui/card_mythic_front.png")};
     private static final int CARD_W = 48, CARD_H = 60;
     private final List<Button> starts = new ArrayList<>(), redeem = new ArrayList<>();
-    private Button risk, cash, charm;
+    private Button risk, cash, charm, skip;
     private int revision = -1;
     private long effectStart, sentAt;
     private boolean pending;
@@ -73,9 +73,22 @@ public final class VFortunaScreen extends VeloriaContainerScreen<VFortunaMenu> {
             }
             redeem.add(b);
         }
-        button("fortuna.skip", 287, 12, 49, () -> { effectStart = 0; updateButtons(); });
+        skip = button("fortuna.skip", 280, 12, 58, () -> {
+            boolean enabled = VCoinsPurchaseConfirm.toggleFortunaSkipFx();
+            if (enabled) {
+                effectStart = 0;
+            }
+            if (minecraft != null) {
+                minecraft.getSoundManager().play(SimpleSoundInstance.forUI(
+                        SoundEvents.UI_BUTTON_CLICK.value(), enabled ? 1.15f : 0.85f));
+            }
+            updateButtons();
+        });
         start.setTooltip(Tooltip.create(Component.translatable("fortuna.rules")));
         updateButtons();
+    }
+    private boolean isSkipFx() {
+        return VCoinsPurchaseConfirm.isFortunaSkipFx() || VCoinsPurchaseConfirm.isReducedMotion();
     }
     private void send(int action) {
         if (pending || minecraft == null || minecraft.gameMode == null) return;
@@ -87,14 +100,18 @@ public final class VFortunaScreen extends VeloriaContainerScreen<VFortunaMenu> {
         super.containerTick();
         if (menu.value(7) != revision) {
             if (revision >= 0) {
-                effectStart = System.currentTimeMillis();
+                if (isSkipFx()) {
+                    effectStart = 0;
+                } else {
+                    effectStart = System.currentTimeMillis();
+                    minecraft.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.ENCHANTMENT_TABLE_USE, 0.8f + menu.value(1) * 0.12f));
+                }
                 outcomeSound = true;
-                minecraft.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.ENCHANTMENT_TABLE_USE, 0.8f + menu.value(1) * 0.12f));
             }
             revision = menu.value(7); pending = false;
         }
         if (pending && System.currentTimeMillis() - sentAt > 1500) pending = false;
-        if (outcomeSound && (VCoinsPurchaseConfirm.isReducedMotion() || System.currentTimeMillis() - effectStart >= 550)) {
+        if (outcomeSound && (isSkipFx() || System.currentTimeMillis() - effectStart >= 550)) {
             outcomeSound = false;
             var sound = switch (menu.value(6)) {
                 case 2 -> SoundEvents.PLAYER_LEVELUP;
@@ -109,8 +126,13 @@ public final class VFortunaScreen extends VeloriaContainerScreen<VFortunaMenu> {
     private void updateButtons() {
         boolean active = menu.value(0) == 1;
         int tier = menu.value(1);
+        boolean skipFx = isSkipFx();
+        if (skip != null) {
+            skip.setMessage(Component.literal(skipFx ? "✓ " : "").append(Component.translatable("fortuna.skip")));
+            skip.setTooltip(Tooltip.create(Component.translatable(skipFx ? "fortuna.skip.tip.on" : "fortuna.skip.tip.off")));
+        }
         boolean ready = !pending && System.currentTimeMillis() - sentAt >= 550
-                && (VCoinsPurchaseConfirm.isReducedMotion() || System.currentTimeMillis() - effectStart >= 700);
+                && (skipFx || System.currentTimeMillis() - effectStart >= 700);
         for (int i = 0; i < starts.size(); i++) {
             Button b = starts.get(i); b.visible = !active; b.active = ready;
             b.setMessage(Component.literal(i == selectedCharm ? "◆ " : "").append(Component.translatable("fortuna.charm." + i)));
@@ -171,9 +193,12 @@ public final class VFortunaScreen extends VeloriaContainerScreen<VFortunaMenu> {
 
         // Center Altar & Astrolabe VFX
         double seconds = System.currentTimeMillis() / 1000.0;
-        boolean motion = !VCoinsPurchaseConfirm.isReducedMotion();
+        boolean motion = !isSkipFx();
         long elapsed = System.currentTimeMillis() - effectStart;
         renderCenterAltar(g, x + 177, y + 118, tier, active, elapsed, motion, seconds);
+        if (!motion && skip != null) {
+            InventoryTextures.frame(g, skip.getX() - 1, skip.getY() - 1, skip.getWidth() + 2, skip.getHeight() + 2, 0xFFFFD36B);
+        }
 
         int charmId = menu.value(2);
         Component info;
@@ -308,7 +333,8 @@ public final class VFortunaScreen extends VeloriaContainerScreen<VFortunaMenu> {
 
     private void card(GuiGraphicsExtractor g, int x, int y, int tier, Component label, boolean show) {
         long elapsed = System.currentTimeMillis() - effectStart;
-        boolean flip = !VCoinsPurchaseConfirm.isReducedMotion() && elapsed >= 0 && elapsed < 700;
+        boolean motion = !isSkipFx();
+        boolean flip = motion && elapsed >= 0 && elapsed < 700;
         int cardX = x + (88 - CARD_W) / 2, cardY = y + 12;
         int style = tier >= 5 ? 2 : (tier >= 3 ? 1 : 0);
         g.centeredText(font, Component.literal(font.plainSubstrByWidth(label.getString(), 104)), x + 44, y, 0xFFCCC0D8);
@@ -329,7 +355,7 @@ public final class VFortunaScreen extends VeloriaContainerScreen<VFortunaMenu> {
             g.itemDecorations(font, stack, cardX + 16, cardY + 22);
         }
         g.pose().popMatrix();
-        if (show && style >= 1) {
+        if (motion && show && style >= 1) {
             double time = System.currentTimeMillis() / 1000.0;
             VeloriaCardVfx.ambient(g, cardX, cardY, time, 0.90f, 0f, false, style == 2);
         }

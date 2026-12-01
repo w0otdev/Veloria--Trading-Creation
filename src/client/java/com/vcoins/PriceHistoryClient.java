@@ -51,8 +51,17 @@ final class PriceHistoryClient {
 
     /** Returns cached data for the hovered key (may be null) and schedules a refresh when due. */
     static Entry poll(String key) {
+        return poll(key, true);
+    }
+
+    /** Immediate poll for an explicitly selected item in the Price History view (no hover delay). */
+    static Entry pollImmediate(String key) {
+        return poll(key, false);
+    }
+
+    private static Entry poll(String key, boolean withHoverDelay) {
         long now = System.currentTimeMillis();
-        if (!key.equals(hoverKey)) {
+        if (withHoverDelay && !key.equals(hoverKey)) {
             hoverKey = key;
             hoverSinceMs = now;
         }
@@ -60,7 +69,7 @@ final class PriceHistoryClient {
         boolean fresh = entry != null && entry.hasData() && now - entry.receivedAtMs < REFRESH_MS;
         boolean inFlight = entry != null && entry.requestedAtMs > entry.receivedAtMs
                 && now - entry.requestedAtMs < REQUEST_TIMEOUT_MS;
-        boolean hoverSettled = (entry != null && entry.hasData()) || now - hoverSinceMs >= HOVER_DELAY_MS;
+        boolean hoverSettled = !withHoverDelay || (entry != null && entry.hasData()) || now - hoverSinceMs >= HOVER_DELAY_MS;
         if (!fresh && !inFlight && hoverSettled && ClientPlayNetworking.canSend(PriceHistoryRequestPayload.ID)) {
             if (entry == null) {
                 entry = new Entry(key);

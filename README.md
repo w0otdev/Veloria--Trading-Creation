@@ -50,12 +50,17 @@ Prices are rounded to whole Velicoins, so a small movement may not change the di
 number every second.
 
 Every **10 real days**, the market selects **three distinct commodity families**:
-two demand surges and one supply crash. At their strongest, primary items approach
-**4× their reference price (+300%)** or **0.05× (-95%)**, including rare items.
-Material variants and equipment in the same family share the event; closely related
-products receive 60% of its influence. For example, an iron meta affects ingots,
-blocks and iron tools, with a smaller effect on hoppers, buckets and anvils.
-Overlapping events use the strongest relationship rather than multiplying extremes.
+two demand surges and one supply crash. Price ceilings depend on item scarcity:
+abundant natural materials (dirt, stone, wood, flowers, basic crops, and common drops)
+stay capped at **1.65× (+65%)**; craftable commodities cap at **4× (+300%)**; and truly
+**uncraftable scarce items** (such as Elytra, Heavy Core, Heart of the Sea, Ancient Debris,
+Echo Shards, and boss drops) have **no 300% cap** and can surge by **thousands of percent**
+during extreme market shortages or heavy buyout squeezes. Supply crashes can still pull
+prices down toward **0.05× (-95%)**, including rare items. Material variants and equipment
+in the same family share the event; closely related products receive 60% of its influence.
+For example, an iron meta affects ingots, blocks and iron tools, with a smaller effect on
+hoppers, buckets and anvils. Overlapping events use the strongest relationship rather than
+multiplying extremes.
 
 Events build smoothly toward the middle of each ten-day window and fade before the
 next one. Short price waves continue throughout. Windows are anchored to Unix time,

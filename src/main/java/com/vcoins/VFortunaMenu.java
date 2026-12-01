@@ -12,7 +12,7 @@ public final class VFortunaMenu extends AbstractContainerMenu {
         super(VCoinsMod.VFORTUNA_MENU, id); this.inventory = inventory;
         addDataSlots(state);
         if (inventory.player instanceof ServerPlayer) {
-            long price = VFortuna.entryPrice(inventory.player.registryAccess());
+            long price = VFortuna.liveEntryPrice(inventory.player.registryAccess());
             for (int i = 0; i < 4; i++) state.set(14 + i, (int)(price >>> (i * 16)) & 65535);
         }
         refresh();
